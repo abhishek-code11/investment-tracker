@@ -1,0 +1,678 @@
+from datetime import date
+
+from django.db import transaction as db_transaction
+from django.db.models import Q
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from django.http import Http404
+from rest_framework.exceptions import ValidationError
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.models import User
+from accounts.permissions import IsAdminRole
+
+from . import churn, metrics, prices, reports, sip
+from .models import (
+    Category,
+    Investment,
+    InvestmentMode,
+    Security,
+    SecurityKind,
+    Status,
+    Transaction,
+    TransactionKind,
+    Valuation,
+    ValuationSource,
+)
+from .serializers import (
+    BuySerializer,
+    CloseSerializer,
+    InvestmentCreateSerializer,
+    InvestmentDetailSerializer,
+    InvestmentSerializer,
+    InvestmentUpdateSerializer,
+    SecuritySerializer,
+    SellSerializer,
+    TransactionSerializer,
+    TransactionUpdateSerializer,
+    transaction_amount,
+    ValuationSerializer,
+)
+
+ORDERABLE = {"name", "opened_on", "created_at", "status", "category"}
+
+
+def _ledger(investment):
+    """Transactions straight from the database, in ledger order.
+
+    `investment` arrives with its transactions prefetched, and that cache is a
+    snapshot from before this request wrote anything. Re-booking or deciding
+    status from it would use figures that are already out of date.
+    """
+    return list(
+        Transaction.objects.filter(investment=investment).order_by("txn_date", "id")
+    )
+
+
+def _transactions_payload(investment):
+    """Transactions with how much of each purchase is still unsold."""
+    transactions = list(investment.transactions.all())
+    remaining = {
+        lot["txn"].id: lot["remaining"] for lot in metrics.build_lots(transactions)["lots"]
+    }
+    return TransactionSerializer(
+        transactions, many=True, context={"lot_remaining": remaining}
+    ).data
+
+
+
+def _owner_filter(request):
+    """The `owner` query parameter, honoured only for admins."""
+    owner = request.query_params.get("owner")
+    return owner if owner and request.user.is_admin else None
+
+
+class InvestmentViewSet(viewsets.ModelViewSet):
+    """Investments, scoped to what the caller is allowed to see.
+
+    Authorisation lives in `get_queryset`, so a member asking for someone
+    else's id gets a 404 - no object, no existence leak, no per-view `if`.
+    """
+
+    throttle_scope = "write"
+
+    def get_queryset(self):
+        queryset = reports.loaded(reports.visible_investments(self.request.user, _owner_filter(self.request)))
+        params = self.request.query_params
+
+        category = params.get("category")
+        if category:
+            queryset = queryset.filter(category=category)
+
+        status_param = params.get("status")
+        if status_param == "OPEN":
+            queryset = queryset.filter(status=Status.ACTIVE)
+        elif status_param == "CLOSED":
+            queryset = queryset.exclude(status=Status.ACTIVE)
+        elif status_param:
+            queryset = queryset.filter(status=status_param)
+
+        search = (params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(name__icontains=search)
+                | Q(notes__icontains=search)
+                | Q(stock_detail__symbol__icontains=search)
+                | Q(mutual_fund_detail__amc__icontains=search)
+                | Q(fixed_deposit_detail__institution__icontains=search)
+            )
+
+        if params.get("date_from"):
+            queryset = queryset.filter(opened_on__gte=params["date_from"])
+        if params.get("date_to"):
+            queryset = queryset.filter(opened_on__lte=params["date_to"])
+
+        ordering = params.get("ordering") or "-opened_on"
+        if ordering.lstrip("-") in ORDERABLE:
+            queryset = queryset.order_by(ordering, "-id")
+        return queryset
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return InvestmentCreateSerializer
+        if self.action in {"update", "partial_update"}:
+            return InvestmentUpdateSerializer
+        if self.action == "retrieve":
+            return InvestmentDetailSerializer
+        return InvestmentSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        investment = serializer.save()
+        investment = self.get_queryset().get(pk=investment.pk)
+        return Response(
+            InvestmentDetailSerializer(investment, context=self.get_serializer_context()).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def update(self, request, *args, **kwargs):
+        super().update(request, *args, **kwargs)
+        investment = self.get_queryset().get(pk=self.get_object().pk)
+        return Response(
+            InvestmentDetailSerializer(investment, context=self.get_serializer_context()).data
+        )
+
+    def destroy(self, request, *args, **kwargs):
+        """Delete only a position that never realised anything.
+
+        Once money has been taken out, the record is history: close it instead.
+        """
+        investment = self.get_object()
+        if investment.transactions.filter(kind=TransactionKind.SELL).exists():
+            raise ValidationError(
+                {"detail": "This investment has recorded sales and cannot be deleted. Close it instead."}
+            )
+        investment.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def _sync_opened_on(self, investment):
+        """The position opens on its earliest purchase.
+
+        Recording a forgotten earlier buy has to move the start date back with
+        it, otherwise the holding period - and every return derived from it -
+        would be measured from the wrong day.
+        """
+        earliest = (
+            Transaction.objects.filter(investment=investment, kind=TransactionKind.BUY)
+            .order_by("txn_date", "id")
+            .values_list("txn_date", flat=True)
+            .first()
+        )
+        if earliest and earliest != investment.opened_on:
+            investment.opened_on = earliest
+            investment.save(update_fields=["opened_on", "updated_at"])
+
+    def _sync_status(self, investment, closed_on=None):
+        """Keep status in step with the ledger.
+
+        A sale that empties the position closes it; a correction that puts
+        units back has to be able to reopen it again, otherwise fixing a typo
+        would leave a live holding marked as sold.
+        """
+        held = metrics.walk_ledger(_ledger(investment))["units_held"]
+
+        if held > 0:
+            if investment.status == Status.ACTIVE and investment.closed_on is None:
+                return
+            investment.status = Status.ACTIVE
+            investment.closed_on = None
+        else:
+            if investment.status == Status.ACTIVE:
+                investment.status = metrics.closing_status(investment.category)
+            last_sale = (
+                investment.transactions.filter(kind=TransactionKind.SELL)
+                .order_by("-txn_date", "-id")
+                .values_list("txn_date", flat=True)
+                .first()
+            )
+            investment.closed_on = closed_on or last_sale or investment.closed_on
+
+        investment.save(update_fields=["status", "closed_on", "updated_at"])
+
+    def _respond_with(self, investment):
+        investment = self.get_queryset().get(pk=investment.pk)
+        return Response(
+            InvestmentDetailSerializer(investment, context=self.get_serializer_context()).data
+        )
+
+    @action(detail=True, methods=["post"])
+    @db_transaction.atomic
+    def buy(self, request, pk=None):
+        """Add units to an existing position (a further purchase or SIP instalment)."""
+        investment = self.get_object()
+        if investment.status != Status.ACTIVE:
+            raise ValidationError({"detail": "This investment is closed."})
+
+        serializer = BuySerializer(data=request.data, context={"investment": investment})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        Transaction.objects.create(
+            investment=investment,
+            kind=TransactionKind.BUY,
+            txn_date=data["txn_date"],
+            quantity=data["quantity"],
+            price_per_unit=data["price_per_unit"],
+            charges=data["charges"],
+            amount=metrics.money(data["quantity"] * data["price_per_unit"] + data["charges"]),
+            notes=data.get("notes", ""),
+            created_by=request.user,
+        )
+        self._sync_opened_on(investment)
+        return self._respond_with(investment)
+
+    @action(detail=True, methods=["post"])
+    @db_transaction.atomic
+    def sell(self, request, pk=None):
+        """Sell part or all of a position.
+
+        The realised gain and the cost basis consumed are computed here and
+        frozen onto the row: the original purchase is never touched.
+        """
+        investment = self.get_object()
+        serializer = SellSerializer(data=request.data, context={"investment": investment})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        lot_id = data.get("lot") or None
+        booked = metrics.realise(
+            _ledger(investment),
+            data["quantity"],
+            data["price_per_unit"],
+            data["charges"],
+            lot_id=lot_id,
+        )
+        Transaction.objects.create(
+            investment=investment,
+            kind=TransactionKind.SELL,
+            txn_date=data["txn_date"],
+            quantity=data["quantity"],
+            price_per_unit=data["price_per_unit"],
+            charges=data["charges"],
+            amount=booked["amount"],
+            cost_basis=booked["cost_basis"],
+            realized_gain=booked["realized_gain"],
+            source_lot_id=lot_id,
+            notes=data.get("notes", ""),
+            created_by=request.user,
+        )
+
+        self._sync_status(investment, closed_on=data["txn_date"])
+        return self._respond_with(investment)
+
+    @action(detail=True, methods=["post"])
+    def close(self, request, pk=None):
+        """Close a position without proceeds (lapsed, transferred, written off)."""
+        investment = self.get_object()
+        if investment.status != Status.ACTIVE:
+            raise ValidationError({"detail": "This investment is already closed."})
+
+        serializer = CloseSerializer(data=request.data, context={"investment": investment})
+        serializer.is_valid(raise_exception=True)
+        investment.status = serializer.validated_data["status"]
+        investment.closed_on = serializer.validated_data["closed_on"]
+        if serializer.validated_data.get("notes"):
+            investment.notes = f"{investment.notes}\n{serializer.validated_data['notes']}".strip()
+        investment.save(update_fields=["status", "closed_on", "notes", "updated_at"])
+        return self._respond_with(investment)
+
+    @action(detail=True, methods=["get", "post"])
+    def valuations(self, request, pk=None):
+        """Price marks. POST re-marks a date; FDs are formula-valued and reject marks."""
+        investment = self.get_object()
+
+        if request.method == "GET":
+            return Response(ValuationSerializer(investment.valuations.all(), many=True).data)
+
+        if investment.category == Category.FIXED_DEPOSIT:
+            raise ValidationError(
+                {"detail": "A fixed deposit is valued from its interest rate, not a price mark."}
+            )
+
+        serializer = ValuationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        Valuation.objects.update_or_create(
+            investment=investment,
+            as_of=serializer.validated_data["as_of"],
+            defaults={
+                "price_per_unit": serializer.validated_data["price_per_unit"],
+                "source": ValuationSource.MANUAL,
+                "created_by": request.user,
+            },
+        )
+        return self._respond_with(investment)
+
+    @action(detail=True, methods=["get", "post"], url_path="sip-instalments")
+    def sip_instalments(self, request, pk=None):
+        """What the SIP schedule owes, and (on POST) record it.
+
+        GET proposes; POST commits. Instalments are never posted on their own:
+        a mandate can bounce or be paused, and inventing transactions would
+        quietly corrupt the returns this whole app exists to report.
+        """
+        investment = self.get_object()
+        schedule = sip.schedule_summary(investment)
+        if schedule is None:
+            raise ValidationError({"detail": "This investment is not set up as a SIP."})
+        if not schedule["has_schedule"]:
+            raise ValidationError(
+                {"detail": "Set the SIP instalment amount before catching up instalments."}
+            )
+
+        rows, problem = sip.build_instalments(investment)
+        if problem:
+            raise ValidationError({"detail": problem})
+
+        if request.method == "GET":
+            return Response({"schedule": schedule, "instalments": rows})
+
+        priced = [row for row in rows if row["units"]]
+        if not priced:
+            raise ValidationError({"detail": "Nothing is due to be posted."})
+
+        with db_transaction.atomic():
+            Transaction.objects.bulk_create(
+                [
+                    Transaction(
+                        investment=investment,
+                        kind=TransactionKind.BUY,
+                        txn_date=row["txn_date"],
+                        quantity=row["units"],
+                        price_per_unit=row["nav"],
+                        charges=0,
+                        amount=metrics.money(row["units"] * row["nav"]),
+                        notes="SIP instalment",
+                        created_by=request.user,
+                    )
+                    for row in priced
+                ]
+            )
+            self._sync_status(investment)
+            self._sync_opened_on(investment)
+
+        return self._respond_with(investment)
+
+    @action(detail=True, methods=["get"])
+    def transactions(self, request, pk=None):
+        investment = self.get_object()
+        return Response(_transactions_payload(investment))
+
+    @action(
+        detail=True,
+        methods=["patch", "delete"],
+        url_path=r"transactions/(?P<txn_id>[0-9]+)",
+    )
+    @db_transaction.atomic
+    def transaction(self, request, pk=None, txn_id=None):
+        """Correct or remove one recorded transaction.
+
+        Reached through `get_object`, so a transaction can only ever be touched
+        by someone allowed to see the investment that owns it.
+
+        Any change here re-books every later sale: the cost basis and gain
+        frozen at sale time were derived from figures that have just moved, and
+        leaving them would report a profit the ledger no longer supports.
+        """
+        investment = self.get_object()
+        try:
+            txn = investment.transactions.get(pk=txn_id)
+        except Transaction.DoesNotExist:
+            raise Http404
+
+        if request.method == "DELETE":
+            return self._delete_transaction(investment, txn)
+
+        serializer = TransactionUpdateSerializer(txn, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save()
+        updated.amount = transaction_amount(updated)
+        updated.save(update_fields=["amount"])
+
+        self._rebook(investment)
+        return self._respond_with(investment)
+
+    def _delete_transaction(self, investment, txn):
+        if txn.kind == TransactionKind.BUY:
+            if txn.sales.exists():
+                raise ValidationError(
+                    {
+                        "detail": (
+                            "This purchase has sales recorded against it. Remove those sales "
+                            "first, or edit this purchase instead."
+                        )
+                    }
+                )
+            remaining = [item for item in _ledger(investment) if item.pk != txn.pk]
+            problem = metrics.ledger_problem(remaining)
+            if problem:
+                raise ValidationError({"detail": problem})
+
+        if investment.transactions.count() == 1:
+            raise ValidationError(
+                {
+                    "detail": (
+                        "An investment needs at least one purchase. Delete the whole "
+                        "investment instead."
+                    )
+                }
+            )
+
+        txn.delete()
+        self._rebook(investment)  # also moves the opening date if it needs to
+        return self._respond_with(investment)
+
+    def _rebook(self, investment):
+        """Recompute dependent sales, then bring status and dates back in step."""
+        transactions = _ledger(investment)
+        for sale in metrics.rebook_sales(transactions):
+            sale.save(update_fields=["cost_basis", "realized_gain", "amount"])
+        self._sync_status(investment)
+        self._sync_opened_on(investment)
+
+    @action(detail=False, methods=["post"], url_path="refresh-prices", throttle_scope="prices")
+    def refresh_prices(self, request):
+        """Pull live prices for every priceable holding the caller can see.
+
+        Scoped through `get_queryset`, so this can only ever touch the caller's
+        own investments (or, for an admin, the user they are filtered to). The
+        active list filters apply, so refreshing while filtered to Stocks
+        refreshes exactly what is on screen.
+        """
+        # Bring SIPs up to date first, so a newly posted instalment is included
+        # in the very same refresh rather than a run behind.
+        added, sip_problems = self._catch_up_sips(request)
+
+        queryset = self.get_queryset().filter(
+            status=Status.ACTIVE, category__in=prices.SUPPORTED_CATEGORIES
+        )
+        report = prices.refresh_prices(list(queryset), request.user)
+        report["sip_instalments_added"] = added
+        report["sip_problems"] = sip_problems
+
+        if not report["updated"] and not report["failed"]:
+            report["detail"] = "There are no holdings that can be priced automatically yet."
+        return Response(report)
+
+    def _catch_up_sips(self, request):
+        """Post any SIP instalments that have fallen due, for everything visible."""
+        added, problems = 0, []
+        scheduled = self.get_queryset().filter(
+            status=Status.ACTIVE,
+            category=Category.MUTUAL_FUND,
+            mutual_fund_detail__mode=InvestmentMode.SIP,
+        )
+        for investment in scheduled:
+            with db_transaction.atomic():
+                count, problem = sip.catch_up(investment, request.user)
+                if count:
+                    self._sync_opened_on(investment)
+                    self._sync_status(investment)
+            added += count
+            if problem:
+                problems.append({"id": investment.id, "name": investment.name, "reason": problem})
+        return added, problems
+
+    @action(detail=True, methods=["get"], url_path="priceable")
+    def priceable(self, request, pk=None):
+        """Whether this holding can be priced, and by what."""
+        plan = prices.price_plan(self.get_object()) or {}
+        return Response(
+            {
+                "can_fetch": bool(plan.get("via")),
+                "via": plan.get("via"),
+                "reason": plan.get("reason"),
+            }
+        )
+
+    @action(detail=True, methods=["post"], url_path="refresh-price", throttle_scope="prices")
+    def refresh_price(self, request, pk=None):
+        """Pull a live price for one holding and return it fully recalculated."""
+        investment = self.get_object()
+        if investment.status != Status.ACTIVE:
+            raise ValidationError({"detail": "This investment is closed."})
+
+        report = prices.refresh_prices([investment], request.user)
+        if report["failed"]:
+            raise ValidationError({"detail": report["failed"][0]["reason"]})
+        if report["skipped"]:
+            raise ValidationError({"detail": report["skipped"][0]["reason"]})
+        return self._respond_with(investment)
+
+
+class SecuritySearchView(APIView):
+    """Type-ahead over the locally mirrored exchange listing.
+
+    Nobody should have to remember that Infosys trades as INFY. Searching by
+    company name, symbol or ISIN against our own indexed table keeps this a
+    single fast query with no outbound call per keystroke.
+    """
+
+    def get(self, request):
+        query = (request.query_params.get("q") or "").strip()
+        if len(query) < 2:
+            return Response([])
+
+        try:
+            limit = min(int(request.query_params.get("limit", 12)), 25)
+        except (TypeError, ValueError):
+            limit = 12
+
+        upper = query.upper()
+        queryset = Security.objects.filter(is_active=True)
+
+        # A stock form should not offer fund schemes, and vice versa.
+        kinds = [k for k in (request.query_params.get("kind") or "").split(",") if k]
+        if kinds:
+            queryset = queryset.filter(kind__in=kinds)
+
+        # Every word must appear somewhere in the name, so "gold bees" finds
+        # NIPINDETFGOLDBEES and "parag parikh flexi" narrows instead of widening.
+        by_name = Q()
+        for token in query.split():
+            by_name &= Q(name__icontains=token)
+
+        matches = queryset.filter(
+            by_name | Q(symbol__istartswith=upper) | Q(isin__iexact=upper)
+        )[:120]
+
+        def rank(security):
+            """Exact symbol first, then symbol prefix, then where the name matches."""
+            name = security.name.upper()
+            if security.symbol == upper or security.isin == upper:
+                return (0, security.symbol)
+            if security.symbol.startswith(upper):
+                return (1, len(security.symbol), security.symbol)
+            if name.startswith(upper):
+                return (2, len(name), security.symbol)
+            return (3, name.find(upper), security.symbol)
+
+        ordered = sorted(matches, key=rank)
+        return Response(SecuritySerializer(ordered[:limit], many=True).data)
+
+
+class DashboardView(APIView):
+    """Portfolio overview for the caller, or for one user when an admin asks."""
+
+    def get(self, request):
+        owner_id = _owner_filter(request)
+        investments = list(reports.loaded(reports.visible_investments(request.user, owner_id)))
+        pairs = reports.summarise_all(investments)
+
+        scope_user = request.user
+        if owner_id:
+            scope_user = User.objects.filter(pk=owner_id).first() or request.user
+
+        return Response(
+            {
+                "scope": {
+                    "user_id": scope_user.id if owner_id or not request.user.is_admin else None,
+                    "user_name": (scope_user.display_name or scope_user.username)
+                    if owner_id or not request.user.is_admin
+                    else "All family members",
+                    "is_family_view": request.user.is_admin and not owner_id,
+                },
+                "totals": reports.portfolio(pairs),
+                "categories": reports.by_category(pairs),
+                "timeline": reports.value_timeline(investments),
+                "recent": reports.history(pairs, limit=8),
+            }
+        )
+
+
+class CategoryReportView(APIView):
+    def get(self, request):
+        pairs = reports.summarise_all(
+            reports.loaded(reports.visible_investments(request.user, _owner_filter(request)))
+        )
+        return Response({"totals": reports.portfolio(pairs), "categories": reports.by_category(pairs)})
+
+
+class UserReportView(APIView):
+    """User-wise portfolio comparison. Admin only."""
+
+    permission_classes = [IsAdminRole]
+
+    def get(self, request):
+        investments = list(reports.loaded(Investment.objects.all()))
+        by_owner = {}
+        for investment in investments:
+            by_owner.setdefault(investment.owner_id, []).append(investment)
+
+        rows = reports.by_user(
+            [
+                (user, reports.summarise_all(by_owner.get(user.id, [])))
+                for user in User.objects.all()
+            ]
+        )
+        pairs = reports.summarise_all(investments)
+        return Response({"totals": reports.portfolio(pairs), "users": rows})
+
+
+class PerformanceReportView(APIView):
+    """Every holding and every purchase lot with its return, for hold-or-sell calls.
+
+    Rows carry a holding-period bucket so the client can filter instantly rather
+    than round-tripping for each dropdown change.
+    """
+
+    def get(self, request):
+        pairs = reports.summarise_all(
+            reports.loaded(reports.visible_investments(request.user, _owner_filter(request)))
+        )
+        return Response(reports.performance(pairs))
+
+
+class ChurnReportView(APIView):
+    """What to trim, hold a little longer, or harvest - and why.
+
+    Scoped like every other read: a member sees only their own holdings.
+    """
+
+    def get(self, request):
+        investments = list(
+            reports.loaded(reports.visible_investments(request.user, _owner_filter(request)))
+        )
+        pairs = reports.summarise_all(investments)
+        return Response(churn.analyse(pairs))
+
+
+class HistoryReportView(APIView):
+    def get(self, request):
+        investments = list(reports.loaded(reports.visible_investments(request.user, _owner_filter(request))))
+        pairs = reports.summarise_all(investments)
+        closed = [
+            {
+                "id": inv.id,
+                "name": inv.name,
+                "category": inv.category,
+                "status": inv.status,
+                "opened_on": inv.opened_on,
+                "closed_on": inv.closed_on,
+                "total_invested": summary["total_invested"],
+                "total_proceeds": summary["total_proceeds"],
+                "realized_gain": summary["realized_gain"],
+                "return_pct": summary["return_pct"],
+                "holding_period": summary["holding_period"],
+            }
+            for inv, summary in pairs
+            if inv.status != Status.ACTIVE
+        ]
+        return Response(
+            {
+                "monthly": reports.monthly_activity(pairs),
+                "events": reports.history(pairs),
+                "closed": sorted(closed, key=lambda row: row["closed_on"] or date.min, reverse=True),
+            }
+        )

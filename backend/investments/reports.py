@@ -1,0 +1,349 @@
+"""Portfolio aggregation.
+
+Every report is built from `metrics.summarise` so a number can never disagree
+with the same number on the investment screen.
+"""
+
+from collections import defaultdict
+from datetime import date, timedelta
+from decimal import Decimal
+
+from django.db.models import Prefetch
+
+from . import metrics
+from .models import Category, Investment, Status, Transaction, TransactionKind, Valuation
+
+ZERO = Decimal("0")
+_ONE_DAY = timedelta(days=1)
+
+
+def loaded(queryset):
+    """Attach everything `summarise` needs, in a fixed number of queries."""
+    return queryset.select_related(
+        "owner",
+        "stock_detail",
+        "mutual_fund_detail",
+        "fixed_deposit_detail",
+        "gold_detail",
+    ).prefetch_related(
+        Prefetch("transactions", queryset=Transaction.objects.order_by("txn_date", "id")),
+        Prefetch("valuations", queryset=Valuation.objects.order_by("-as_of", "-id")),
+    )
+
+
+def summarise_all(investments, as_of=None):
+    return [(inv, metrics.summarise(inv, as_of=as_of)) for inv in investments]
+
+
+def portfolio(pairs):
+    summaries = [summary for _, summary in pairs]
+    totals = metrics.portfolio_totals(summaries)
+    totals["active_count"] = sum(1 for inv, _ in pairs if inv.status == Status.ACTIVE)
+    totals["closed_count"] = sum(1 for inv, _ in pairs if inv.status != Status.ACTIVE)
+    totals["investment_count"] = len(pairs)
+    return totals
+
+
+def by_category(pairs):
+    """One row per category, including categories the user holds nothing in."""
+    buckets = defaultdict(list)
+    for investment, summary in pairs:
+        buckets[investment.category].append((investment, summary))
+
+    rows = []
+    for value, label in Category.choices:
+        group = buckets.get(value, [])
+        totals = metrics.portfolio_totals([s for _, s in group]) if group else metrics.portfolio_totals([])
+        ranked = sorted(
+            (pair for pair in group if pair[1]["return_pct"] is not None),
+            key=lambda pair: pair[1]["return_pct"],
+        )
+        rows.append(
+            {
+                "category": value,
+                "label": label,
+                "count": len(group),
+                "active_count": sum(1 for inv, _ in group if inv.status == Status.ACTIVE),
+                **totals,
+                "best": _brief(ranked[-1]) if ranked else None,
+                "worst": _brief(ranked[0]) if len(ranked) > 1 else None,
+            }
+        )
+    return rows
+
+
+def _brief(pair):
+    investment, summary = pair
+    return {
+        "id": investment.id,
+        "name": investment.name,
+        "total_gain": summary["total_gain"],
+        "return_pct": summary["return_pct"],
+    }
+
+
+def by_user(users_with_pairs):
+    rows = []
+    for user, pairs in users_with_pairs:
+        totals = portfolio(pairs)
+        rows.append(
+            {
+                "user_id": user.id,
+                "username": user.username,
+                "display_name": user.display_name or user.username,
+                "is_active": user.is_active,
+                "role": user.role,
+                **totals,
+            }
+        )
+    rows.sort(key=lambda row: row["current_value"], reverse=True)
+    return rows
+
+
+def value_timeline(investments, months=12, as_of=None):
+    """Invested vs. portfolio value at each month end, oldest first.
+
+    Re-derives each point from the ledger as it stood on that date, so a sale
+    or a back-dated purchase shows up in the right month.
+    """
+    as_of = as_of or date.today()
+    if not investments:
+        return []
+
+    points = []
+    for offset in range(months - 1, -1, -1):
+        point_date = _month_end(as_of, offset)
+        relevant = [inv for inv in investments if inv.opened_on <= point_date]
+        if not relevant and not points:
+            continue
+        totals = metrics.portfolio_totals(
+            [metrics.summarise(inv, as_of=point_date) for inv in relevant]
+        )
+        points.append(
+            {
+                "date": point_date,
+                "invested": totals["invested"],
+                "current_value": totals["current_value"],
+                "realized_gain": totals["realized_gain"],
+            }
+        )
+    return points
+
+
+def _month_end(anchor, months_back):
+    """The last day of the month `months_back` before `anchor` (anchor itself for 0)."""
+    if months_back == 0:
+        return anchor
+    year, month = anchor.year, anchor.month - months_back
+    while month < 1:
+        month += 12
+        year -= 1
+    next_month_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return date(next_month_year, next_month, 1) - _ONE_DAY
+
+
+def history(pairs, limit=200):
+    """Chronological record of money movements and what each one realised."""
+    events = []
+    for investment, _ in pairs:
+        for txn in investment.transactions.all():
+            events.append(
+                {
+                    "date": txn.txn_date,
+                    "kind": txn.kind,
+                    "investment_id": investment.id,
+                    "investment_name": investment.name,
+                    "category": investment.category,
+                    "owner_name": investment.owner.display_name or investment.owner.username,
+                    "quantity": txn.quantity,
+                    "amount": txn.amount,
+                    "realized_gain": txn.realized_gain,
+                }
+            )
+    events.sort(key=lambda event: (event["date"], event["investment_id"]), reverse=True)
+    return events[:limit]
+
+
+def monthly_activity(pairs, months=12, as_of=None):
+    """Per-month invested / withdrawn / realised, newest month last."""
+    as_of = as_of or date.today()
+    cutoff = _month_end(as_of, months - 1).replace(day=1)
+    buckets = {}
+
+    for investment, _ in pairs:
+        for txn in investment.transactions.all():
+            if txn.txn_date < cutoff:
+                continue
+            key = txn.txn_date.strftime("%Y-%m")
+            bucket = buckets.setdefault(
+                key, {"month": key, "invested": ZERO, "withdrawn": ZERO, "realized_gain": ZERO,
+                      "buys": 0, "sells": 0}
+            )
+            if txn.kind == TransactionKind.BUY:
+                bucket["invested"] += txn.amount
+                bucket["buys"] += 1
+            else:
+                bucket["withdrawn"] += txn.amount
+                bucket["realized_gain"] += txn.realized_gain or ZERO
+                bucket["sells"] += 1
+
+    return [buckets[key] for key in sorted(buckets)]
+
+
+def visible_investments(user, owner_id=None):
+    """The authorisation boundary for every read of investment data.
+
+    A member only ever sees their own rows; an admin may narrow to one user.
+    The requested owner id is a *filter*, never a grant.
+    """
+    queryset = Investment.objects.all()
+    if user.is_admin:
+        if owner_id:
+            queryset = queryset.filter(owner_id=owner_id)
+    else:
+        queryset = queryset.filter(owner=user)
+    return queryset
+
+
+# --- Performance, for hold-or-sell decisions ------------------------------
+
+#: Holding-period buckets, longest label first when rendered.
+HOLDING_BUCKETS = [
+    ("UP_TO_1M", "Up to 1 month", 0, 30),
+    ("1M_TO_3M", "1 to 3 months", 31, 91),
+    ("3M_TO_6M", "3 to 6 months", 92, 182),
+    ("6M_TO_1Y", "6 months to 1 year", 183, 365),
+    ("OVER_1Y", "More than 1 year", 366, None),
+]
+
+
+def bucket_for(days):
+    for key, _, low, high in HOLDING_BUCKETS:
+        if days >= low and (high is None or days <= high):
+            return key
+    return HOLDING_BUCKETS[-1][0]
+
+
+def annualised_pct(cost, value, days):
+    """Compound annual growth. Meaningless over a few weeks, so short holdings
+    return None rather than an eye-catching but misleading number."""
+    if days < 90 or cost <= 0 or value <= 0:
+        return None
+    growth = Decimal(value) / Decimal(cost)
+    years = Decimal(days) / Decimal("365")
+    try:
+        return ((growth ** (1 / years) - 1) * Decimal("100")).quantize(Decimal("0.01"))
+    except (ArithmeticError, ValueError):
+        return None
+
+
+BUCKET_ORDER = {key: index for index, (key, _, _, _) in enumerate(HOLDING_BUCKETS)}
+
+
+def performance(pairs, as_of=None):
+    """One row per holding and one per purchase lot, each with its return.
+
+    A holding bought more than once spans several holding periods, so it carries
+    `holding_buckets`: every period its open purchases fall into. Filtering on
+    one period would otherwise hide a recent top-up behind the date of the first
+    purchase - the holding would look older than half of it actually is.
+    """
+    as_of = as_of or date.today()
+    holdings, lot_rows = [], []
+
+    for investment, summary in pairs:
+        held_days = summary["holding_period"]["days"]
+        price = summary["current_price"]
+        is_open = investment.status == Status.ACTIVE
+
+        own_lots = []
+        if is_open:
+            for lot in metrics.open_lots(list(investment.transactions.all())):
+                cost = metrics.money(lot["remaining"] * lot["cost_per_unit"])
+                value = metrics.money(lot["remaining"] * price) if price is not None else cost
+                gain = metrics.money(value - cost)
+                period = metrics.holding_period(lot["txn"].txn_date, as_of)
+                own_lots.append(
+                    {
+                        "id": f"{investment.id}-{lot['txn'].id}",
+                        "investment_id": investment.id,
+                        "lot_id": lot["txn"].id,
+                        "name": investment.name,
+                        "category": investment.category,
+                        "category_display": investment.get_category_display(),
+                        "owner_name": investment.owner.display_name or investment.owner.username,
+                        "status": investment.status,
+                        "opened_on": lot["txn"].txn_date,
+                        "holding_period": period,
+                        "holding_bucket": bucket_for(period["days"]),
+                        "holding_buckets": [bucket_for(period["days"])],
+                        "units_held": metrics.qty(lot["remaining"]),
+                        "invested": cost,
+                        "current_value": value,
+                        "total_gain": gain,
+                        "return_pct": (
+                            (gain / cost * Decimal("100")).quantize(Decimal("0.01"))
+                            if cost
+                            else None
+                        ),
+                        "annualised_pct": annualised_pct(cost, value, period["days"]),
+                        "valuation_source": summary["valuation_source"],
+                        "purchases": 1,
+                    }
+                )
+            lot_rows.extend(own_lots)
+
+        overall_bucket = bucket_for(held_days)
+        buckets = sorted(
+            {row["holding_bucket"] for row in own_lots} or {overall_bucket},
+            key=lambda key: BUCKET_ORDER[key],
+        )
+        lot_days = [row["holding_period"]["days"] for row in own_lots]
+
+        holdings.append(
+            {
+                "id": investment.id,
+                "name": investment.name,
+                "category": investment.category,
+                "category_display": investment.get_category_display(),
+                "owner_name": investment.owner.display_name or investment.owner.username,
+                "status": investment.status,
+                "opened_on": investment.opened_on,
+                "closed_on": investment.closed_on,
+                "holding_period": summary["holding_period"],
+                # The bucket of the position as a whole - its oldest units.
+                "holding_bucket": overall_bucket,
+                # Every bucket its open purchases fall into; what the filter uses.
+                "holding_buckets": buckets,
+                "shortest_hold": (
+                    metrics.holding_period(as_of - timedelta(days=min(lot_days)), as_of)
+                    if lot_days
+                    else summary["holding_period"]
+                ),
+                "invested": summary["total_invested"],
+                "current_value": summary["current_value"],
+                "total_gain": summary["total_gain"],
+                "return_pct": summary["return_pct"],
+                "annualised_pct": annualised_pct(
+                    summary["total_invested"],
+                    summary["current_value"] + summary["realized_gain"] + summary["income_received"],
+                    held_days,
+                ),
+                "valuation_source": summary["valuation_source"],
+                "units_held": summary["units_held"],
+                "purchases": sum(
+                    1 for txn in investment.transactions.all() if txn.kind == TransactionKind.BUY
+                ),
+                "open_lots": len(own_lots),
+            }
+        )
+
+    return {
+        "as_of": as_of,
+        "buckets": [
+            {"key": key, "label": label, "from_days": low, "to_days": high}
+            for key, label, low, high in HOLDING_BUCKETS
+        ],
+        "holdings": sorted(holdings, key=lambda row: row["current_value"], reverse=True),
+        "lots": sorted(lot_rows, key=lambda row: row["current_value"], reverse=True),
+    }
