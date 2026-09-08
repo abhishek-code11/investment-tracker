@@ -88,6 +88,34 @@ export const EmptyIcon = (props) => (
   </svg>
 );
 
+export const HouseIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M3.5 10.2 12 3.6l8.5 6.6" />
+    <path d="M5.8 9.4V20h12.4V9.4" />
+    <path d="M9.8 20v-5.2h4.4V20" />
+  </svg>
+);
+
+export const SunIcon = (props) => (
+  <svg {...base} {...props}>
+    <circle cx="12" cy="12" r="4.2" />
+    <path d="M12 2.8v2.2M12 19v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.8 12H5M19 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+  </svg>
+);
+
+export const MoonIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M20 14.4A8.2 8.2 0 1 1 9.6 4a6.6 6.6 0 0 0 10.4 10.4Z" />
+  </svg>
+);
+
+export const MonitorIcon = (props) => (
+  <svg {...base} {...props}>
+    <rect x="2.8" y="4.4" width="18.4" height="12" rx="2" />
+    <path d="M8.5 20h7M12 16.4V20" />
+  </svg>
+);
+
 export const RefreshIcon = ({ spinning, style, ...props }) => (
   <svg
     {...base}

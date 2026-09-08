@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 import dj_database_url
+from django.db.backends.signals import connection_created
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
@@ -94,6 +95,36 @@ DATABASES = {
         conn_health_checks=True,
     )
 }
+
+# A relative sqlite path in DATABASE_URL is resolved by dj_database_url against the *current
+# working directory*, so `dev.cmd` (which runs manage.py from the repo root) opened a different,
+# empty file than `manage.py` run from backend/ - and every account silently vanished. Anchor it.
+_db_name = DATABASES["default"].get("NAME") or ""
+if "sqlite" in DATABASES["default"]["ENGINE"] and _db_name not in {"", ":memory:"}:
+    DATABASES["default"]["NAME"] = str(BASE_DIR / _db_name)
+
+
+_ANNOUNCED = set()
+
+
+def _log_db_connection(sender, connection, **kwargs):
+    if connection.alias in _ANNOUNCED:
+        return
+    _ANNOUNCED.add(connection.alias)
+    settings_dict = connection.settings_dict
+    target = settings_dict.get("NAME")
+    host = settings_dict.get("HOST")
+    if host:
+        target = "%s@%s:%s/%s" % (
+            settings_dict.get("USER") or "-",
+            host,
+            settings_dict.get("PORT") or "-",
+            target,
+        )
+    print("Connection established successfully: %s (%s)" % (target, connection.vendor), flush=True)
+
+
+connection_created.connect(_log_db_connection)
 
 AUTH_USER_MODEL = "accounts.User"
 

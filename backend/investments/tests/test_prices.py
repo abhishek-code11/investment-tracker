@@ -206,7 +206,7 @@ class RefreshEndpointTests(APITestCase):
             username="bob", email="bob@family.test", password=PASSWORD
         )
         cls.admin = User.objects.create_user(
-            username="admin", email="admin@family.test", password=PASSWORD, role=Role.ADMIN
+            username="admin", email="admin@family.test", password=PASSWORD, role=Role.SUPER_ADMIN
         )
 
     def _stock(self, owner, name="Infosys", symbol="INFY"):

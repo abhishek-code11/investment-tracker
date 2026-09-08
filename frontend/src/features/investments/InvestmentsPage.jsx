@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { investments as investmentsApi } from '../../api/endpoints';
 import { useDebounced, useResource } from '../../hooks/useResource';
 import { useAuth } from '../auth/AuthContext';
-import { OwnerFilter } from '../users/OwnerFilter';
+import { FamilyFilter, OwnerFilter } from '../users/OwnerFilter';
 import { Button, Skeleton, StatePanel } from '../../components/Ui';
 import { PlusIcon, SearchIcon } from '../../components/Icons';
 import { InvestmentRow, InvestmentTableRow } from './InvestmentRow';
@@ -40,6 +40,14 @@ export function InvestmentsPage() {
   const [statusFilter, setStatusFilter] = useState('OPEN');
   const [ordering, setOrdering] = useState('-opened_on');
   const [owner, setOwner] = useState(searchParams.get('owner'));
+  const [family, setFamily] = useState(searchParams.get('family'));
+
+  // Clearing the owner matters here: one left over from the previous family
+  // would filter the list down to nothing with no obvious reason why.
+  const changeFamily = (next) => {
+    setFamily(next);
+    setOwner(null);
+  };
   const [search, setSearch] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -56,6 +64,7 @@ export function InvestmentsPage() {
           status: statusFilter,
           ordering,
           owner,
+          family,
           search: debouncedSearch,
           date_from: dateFrom,
           date_to: dateTo,
@@ -183,7 +192,12 @@ export function InvestmentsPage() {
               ))}
             </select>
           </label>
-          {isAdmin && <OwnerFilter value={owner} onChange={resetPage(setOwner)} />}
+          {isAdmin && (
+            <>
+              <FamilyFilter value={family} onChange={resetPage(changeFamily)} />
+              <OwnerFilter value={owner} onChange={resetPage(setOwner)} family={family} />
+            </>
+          )}
         </div>
       </div>
 

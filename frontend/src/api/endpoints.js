@@ -37,14 +37,21 @@ export const dashboard = {
 
 export const reports = {
   categories: (params, options) => api.get('/reports/categories/', { ...options, params }),
-  users: (options) => api.get('/reports/users/', options),
+  users: (options, params) => api.get('/reports/users/', { ...options, params }),
   history: (params, options) => api.get('/reports/history/', { ...options, params }),
   churn: (params, options) => api.get('/reports/churn/', { ...options, params }),
   performance: (params, options) => api.get('/reports/performance/', { ...options, params }),
 };
 
+export const families = {
+  list: (options) => api.get('/families/', options),
+  create: (payload) => api.post('/families/', payload),
+  update: (id, payload) => api.patch(`/families/${id}/`, payload),
+  remove: (id) => api.delete(`/families/${id}/`),
+};
+
 export const users = {
-  list: (options) => api.get('/users/', options),
+  list: (options, params) => api.get('/users/', { ...options, params }),
   create: (payload) => api.post('/users/', payload),
   update: (id, payload) => api.patch(`/users/${id}/`, payload),
   resetPassword: (id, new_password) =>

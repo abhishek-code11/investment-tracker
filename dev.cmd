@@ -1,5 +1,9 @@
 @echo off
 REM Starts backend (:8000) and frontend (:5173) in two windows. Double-click or run: dev.cmd
+REM
+REM Every manage.py call runs with backend\ as the working directory, the same as the documented
+REM workflow. A relative sqlite path in DATABASE_URL is resolved against the current directory,
+REM so running it from the repo root instead would open a different, empty database file.
 cd /d "%~dp0"
 
 if not exist "backend\.venv\Scripts\python.exe" (
@@ -10,13 +14,13 @@ if not exist "backend\.venv\Scripts\python.exe" (
 if not exist "backend\.env" copy backend\.env.example backend\.env >nul
 if not exist "frontend\node_modules" (
   echo Installing npm packages...
-  cmd /c "cd frontend && npm install" || goto :fail
+  cmd /c "cd /d "%~dp0frontend" && npm install" || goto :fail
 )
 
-backend\.venv\Scripts\python.exe backend\manage.py migrate || goto :fail
+cmd /c "cd /d "%~dp0backend" && .venv\Scripts\python.exe manage.py migrate" || goto :fail
 
-start "backend"  cmd /k "backend\.venv\Scripts\python.exe backend\manage.py runserver"
-start "frontend" cmd /k "cd frontend && npm run dev"
+start "backend"  cmd /k "cd /d "%~dp0backend" && .venv\Scripts\python.exe manage.py runserver"
+start "frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
 
 echo.
 echo Backend  http://127.0.0.1:8000

@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { dashboard as dashboardApi } from '../../api/endpoints';
 import { useResource } from '../../hooks/useResource';
 import { useAuth } from '../auth/AuthContext';
-import { OwnerFilter } from '../users/OwnerFilter';
+import { FamilyFilter, OwnerFilter } from '../users/OwnerFilter';
 import { BarList, CATEGORY_COLORS, Donut, TrendChart } from '../../components/Charts';
 import { Button, Card, Delta, Skeleton, StatePanel, Stat } from '../../components/Ui';
 import { PlusIcon } from '../../components/Icons';
@@ -13,8 +13,17 @@ export function DashboardPage() {
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const [owner, setOwner] = useState(null);
+  const [family, setFamily] = useState(null);
 
-  const load = useCallback((options) => dashboardApi.load({ owner }, options), [owner]);
+  const changeFamily = (next) => {
+    setFamily(next);
+    setOwner(null);
+  };
+
+  const load = useCallback(
+    (options) => dashboardApi.load({ owner, family }, options),
+    [owner, family],
+  );
   const { data, status, error, reload } = useResource(load);
 
   if (status === 'loading' && !data) {
@@ -47,8 +56,11 @@ export function DashboardPage() {
   return (
     <div className="stack" style={{ paddingTop: 16 }}>
       {isAdmin && (
-        <div className="row-between">
-          <OwnerFilter value={owner} onChange={setOwner} />
+        <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <FamilyFilter value={family} onChange={changeFamily} />
+            <OwnerFilter value={owner} onChange={setOwner} family={family} />
+          </div>
           <span className="faint">{scope.user_name}</span>
         </div>
       )}

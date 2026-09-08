@@ -20,6 +20,9 @@ const ReportsPage = lazy(() =>
   import('./features/reports/ReportsPage').then((m) => ({ default: m.ReportsPage })),
 );
 const UsersPage = lazy(() => import('./features/users/UsersPage').then((m) => ({ default: m.UsersPage })));
+const FamiliesPage = lazy(() =>
+  import('./features/families/FamiliesPage').then((m) => ({ default: m.FamiliesPage })),
+);
 const ProfilePage = lazy(() =>
   import('./features/profile/ProfilePage').then((m) => ({ default: m.ProfilePage })),
 );
@@ -115,6 +118,16 @@ export default function App() {
               <RequireAdmin>
                 <Suspense fallback={<Fallback />}>
                   <UsersPage />
+                </Suspense>
+              </RequireAdmin>
+            }
+          />
+          <Route
+            path="families"
+            element={
+              <RequireAdmin>
+                <Suspense fallback={<Fallback />}>
+                  <FamiliesPage />
                 </Suspense>
               </RequireAdmin>
             }

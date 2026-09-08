@@ -44,7 +44,19 @@ export function AuthProvider({ children }) {
   }, []);
 
   const value = useMemo(
-    () => ({ user, status, login, logout, isAdmin: Boolean(user?.is_admin) }),
+    () => ({
+      user,
+      status,
+      login,
+      logout,
+      // `isAdmin` stays "administers someone", so every existing check keeps
+      // its meaning; the two below are for the things only one of them can do.
+      isAdmin: Boolean(user?.is_admin),
+      isSuperAdmin: Boolean(user?.is_super_admin),
+      isFamilyAdmin: Boolean(user?.is_family_admin),
+      familyId: user?.family ?? null,
+      familyName: user?.family_name ?? null,
+    }),
     [user, status, login, logout],
   );
 

@@ -39,8 +39,11 @@ const SORTS = [
  * than once — a SIP especially — the purchase view is the truthful one, because
  * each instalment has its own holding period and its own return.
  */
-export function PerformanceReport({ owner }) {
-  const load = useCallback((options) => reportsApi.performance({ owner }, options), [owner]);
+export function PerformanceReport({ owner, family }) {
+  const load = useCallback(
+    (options) => reportsApi.performance({ owner, family }, options),
+    [owner, family],
+  );
   const { data, status, error, reload } = useResource(load);
 
   const [bucket, setBucket] = useState('');

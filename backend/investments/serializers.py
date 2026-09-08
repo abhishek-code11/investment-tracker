@@ -426,9 +426,12 @@ class InvestmentCreateSerializer(serializers.ModelSerializer):
 
         owner = request.user
         if owner_id and request.user.is_admin:
-            from accounts.models import User
+            from accounts.scoping import visible_users
 
-            owner = User.objects.filter(pk=owner_id, is_active=True).first()
+            # Scoped rather than global: a family admin may only ever create on
+            # behalf of their own family, and an owner outside it reads as
+            # unknown rather than forbidden - no cross-family existence leak.
+            owner = visible_users(request.user).filter(pk=owner_id, is_active=True).first()
             if owner is None:
                 raise serializers.ValidationError({"owner_id": "Unknown or inactive user."})
 

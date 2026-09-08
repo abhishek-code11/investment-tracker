@@ -1,13 +1,74 @@
 from django.contrib.auth import authenticate, password_validation
 from rest_framework import serializers
 
-from .models import Role, User
+from .models import Family, Role, User
+
+
+ADMIN_ROLES = {Role.SUPER_ADMIN, Role.FAMILY_ADMIN}
+
+
+class FamilySerializer(serializers.ModelSerializer):
+    """A household, with a count so the list is useful on its own."""
+
+    member_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Family
+        fields = ["id", "name", "notes", "is_active", "created_at", "member_count"]
+        read_only_fields = ["id", "created_at", "member_count"]
+
+    def validate_name(self, value):
+        value = " ".join(value.split())
+        if not value:
+            raise serializers.ValidationError("Give the family a name.")
+        clash = Family.objects.filter(name__iexact=value)
+        if self.instance:
+            clash = clash.exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError("A family with this name already exists.")
+        return value
+
+
+def check_assignment(actor, role, family, instance=None):
+    """Whether `actor` may put a user in `family` with `role`.
+
+    A family admin administers one household and must not be able to promote
+    anyone (including themselves) out of it, so every widening move is refused
+    here rather than in the view. Returns nothing; raises ValidationError.
+    """
+    if actor.is_super_admin:
+        if role in ADMIN_ROLES and role == Role.FAMILY_ADMIN and family is None:
+            raise serializers.ValidationError(
+                {"family": "A family admin needs a family to administer."}
+            )
+        return
+
+    own_family_id = actor.administers_family_id
+
+    if role == Role.SUPER_ADMIN:
+        raise serializers.ValidationError(
+            {"role": "Only a super admin can grant super administrator access."}
+        )
+    if family is not None and family.pk != own_family_id:
+        raise serializers.ValidationError(
+            {"family": "You can only manage members of your own family."}
+        )
+    if family is None and instance is None:
+        # Creating: default to the actor's family rather than refusing.
+        return
+    if instance is not None and instance.family_id != own_family_id:
+        raise serializers.ValidationError(
+            {"family": "You can only manage members of your own family."}
+        )
 
 
 class UserSerializer(serializers.ModelSerializer):
     """Read shape for a user. Never exposes password material or internals."""
 
     is_admin = serializers.BooleanField(read_only=True)
+    is_super_admin = serializers.BooleanField(read_only=True)
+    is_family_admin = serializers.BooleanField(read_only=True)
+    family_name = serializers.CharField(source="family.name", read_only=True, default=None)
 
     class Meta:
         model = User
@@ -19,12 +80,24 @@ class UserSerializer(serializers.ModelSerializer):
             "last_name",
             "display_name",
             "role",
+            "family",
+            "family_name",
             "is_admin",
+            "is_super_admin",
+            "is_family_admin",
             "is_active",
             "date_joined",
             "last_login",
         ]
-        read_only_fields = ["id", "date_joined", "last_login", "is_admin"]
+        read_only_fields = [
+            "id",
+            "date_joined",
+            "last_login",
+            "is_admin",
+            "is_super_admin",
+            "is_family_admin",
+            "family_name",
+        ]
 
 
 class UserCreateSerializer(serializers.ModelSerializer):
@@ -40,6 +113,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
             "last_name",
             "display_name",
             "role",
+            "family",
             "is_active",
             "password",
         ]
@@ -54,6 +128,20 @@ class UserCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("An account with this email already exists.")
         return value
 
+    def validate(self, attrs):
+        actor = self.context["request"].user
+        role = attrs.get("role", Role.MEMBER)
+        family = attrs.get("family")
+
+        # A family admin creating an account may only ever fill their own
+        # household, so an omitted family means theirs rather than "none".
+        if family is None and actor.administers_family_id:
+            family = actor.family
+            attrs["family"] = family
+
+        check_assignment(actor, role, family)
+        return attrs
+
     def create(self, validated_data):
         password = validated_data.pop("password")
         user = User(**validated_data)
@@ -63,11 +151,19 @@ class UserCreateSerializer(serializers.ModelSerializer):
 
 
 class UserUpdateSerializer(serializers.ModelSerializer):
-    """Admin-side edits. Role/active flags are the only privileged toggles."""
+    """Admin-side edits. Role, family and active flag are the privileged toggles."""
 
     class Meta:
         model = User
-        fields = ["first_name", "last_name", "display_name", "email", "role", "is_active"]
+        fields = [
+            "first_name",
+            "last_name",
+            "display_name",
+            "email",
+            "role",
+            "family",
+            "is_active",
+        ]
 
     def validate_email(self, value):
         value = value.strip().lower()
@@ -77,15 +173,26 @@ class UserUpdateSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         request = self.context.get("request")
-        if request and self.instance and request.user.pk == self.instance.pk:
-            # Guard against an admin locking themselves out of the only admin account.
+        actor = request.user if request else None
+        role = attrs.get("role", self.instance.role)
+        family = attrs.get("family", self.instance.family)
+
+        if actor is not None:
+            check_assignment(actor, role, family, instance=self.instance)
+
+        if actor is not None and self.instance and actor.pk == self.instance.pk:
+            # Guard against an admin locking themselves out of their own account.
             if attrs.get("is_active") is False:
                 raise serializers.ValidationError(
                     {"is_active": "You cannot deactivate your own account."}
                 )
-            if attrs.get("role") and attrs["role"] != Role.ADMIN:
+            if role not in ADMIN_ROLES:
                 raise serializers.ValidationError(
                     {"role": "You cannot remove your own administrator role."}
+                )
+            if "family" in attrs and actor.is_family_admin and attrs["family"] != self.instance.family:
+                raise serializers.ValidationError(
+                    {"family": "You cannot move your own account to another family."}
                 )
         return attrs
 

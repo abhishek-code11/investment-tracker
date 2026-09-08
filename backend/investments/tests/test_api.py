@@ -50,7 +50,7 @@ class BaseAPITestCase(APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.admin = User.objects.create_user(
-            username="admin", email="admin@family.test", password=PASSWORD, role=Role.ADMIN
+            username="admin", email="admin@family.test", password=PASSWORD, role=Role.SUPER_ADMIN
         )
         cls.alice = User.objects.create_user(
             username="alice", email="alice@family.test", password=PASSWORD

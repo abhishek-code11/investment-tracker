@@ -4,6 +4,7 @@ import { useAuth } from './AuthContext';
 import { useSubmit } from '../../hooks/useResource';
 import { Alert, Button, Card } from '../../components/Ui';
 import { TextInput } from '../../components/Field';
+import { ThemeToggle } from '../theme/ThemeToggle';
 
 export function LoginPage() {
   const { login, status } = useAuth();
@@ -24,7 +25,13 @@ export function LoginPage() {
   return (
     <div className="auth-page">
       <div className="auth-card">
+        <div className="auth-top">
+          <ThemeToggle />
+        </div>
         <div className="auth-brand">
+          <span className="brand-mark brand-mark-lg" aria-hidden="true">
+            ₹
+          </span>
           <h1>Investment Tracker</h1>
           <p>Sign in to see your portfolio.</p>
         </div>

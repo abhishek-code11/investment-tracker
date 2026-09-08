@@ -1,12 +1,14 @@
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../features/auth/AuthContext';
-import { ChartIcon, HomeIcon, ListIcon, UserIcon, UsersIcon } from '../components/Icons';
+import { ThemeToggle } from '../features/theme/ThemeToggle';
+import { ChartIcon, HomeIcon, HouseIcon, ListIcon, UserIcon, UsersIcon } from '../components/Icons';
 
 const NAV = [
   { to: '/', label: 'Home', Icon: HomeIcon, end: true },
   { to: '/investments', label: 'Investments', Icon: ListIcon },
   { to: '/reports', label: 'Reports', Icon: ChartIcon },
   { to: '/users', label: 'Users', Icon: UsersIcon, adminOnly: true },
+  { to: '/families', label: 'Families', Icon: HouseIcon, superAdminOnly: true },
   { to: '/profile', label: 'Profile', Icon: UserIcon },
 ];
 
@@ -15,21 +17,30 @@ const TITLES = {
   '/investments': 'Investments',
   '/investments/new': 'Add investment',
   '/reports': 'Reports',
-  '/users': 'Family members',
+  '/users': 'Members',
+  '/families': 'Families',
   '/profile': 'Profile',
 };
 
 export function AppLayout() {
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, isSuperAdmin } = useAuth();
   const { pathname } = useLocation();
-  const items = NAV.filter((item) => !item.adminOnly || isAdmin);
+  const items = NAV.filter(
+    (item) => (!item.adminOnly || isAdmin) && (!item.superAdminOnly || isSuperAdmin),
+  );
   const title = TITLES[pathname] || 'Investment Tracker';
+  const name = user?.display_name || user?.username;
 
   return (
     <div className="shell">
       {/* Desktop navigation */}
       <nav className="sidebar" aria-label="Main">
-        <div className="brand">Investment Tracker</div>
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            ₹
+          </span>
+          Investment Tracker
+        </div>
         {items.map(({ to, label, Icon, end }) => (
           <NavLink key={to} to={to} end={end}>
             <Icon />
@@ -40,7 +51,7 @@ export function AppLayout() {
           <NavLink to="/profile">
             <UserIcon />
             <span className="legend-name">
-              {user?.display_name || user?.username}
+              {name}
               {isAdmin && <span className="faint"> · Admin</span>}
             </span>
           </NavLink>
@@ -50,11 +61,14 @@ export function AppLayout() {
       <div className="shell-main">
         <header className="topbar">
           <div className="topbar-inner">
-            <div>
+            <div className="topbar-title">
               <h1>{title}</h1>
               <div className="topbar-sub">
-                {isAdmin ? 'Family administrator' : 'Your portfolio'} · {user?.display_name || user?.username}
+                {isAdmin ? 'Family administrator' : 'Your portfolio'} · {name}
               </div>
+            </div>
+            <div className="topbar-actions">
+              <ThemeToggle />
             </div>
           </div>
         </header>

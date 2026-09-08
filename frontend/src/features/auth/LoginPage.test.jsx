@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { LoginPage } from './LoginPage';
 import { AuthProvider } from './AuthContext';
+import { ThemeProvider } from '../theme/ThemeContext';
 import { ApiError } from '../../api/client';
 import { auth } from '../../api/endpoints';
 
@@ -18,11 +19,13 @@ vi.mock('../../api/client', async (importOriginal) => {
 
 const renderLogin = () =>
   render(
-    <MemoryRouter>
-      <AuthProvider>
-        <LoginPage />
-      </AuthProvider>
-    </MemoryRouter>,
+    <ThemeProvider>
+      <MemoryRouter>
+        <AuthProvider>
+          <LoginPage />
+        </AuthProvider>
+      </MemoryRouter>
+    </ThemeProvider>,
   );
 
 describe('LoginPage', () => {

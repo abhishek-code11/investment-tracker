@@ -9,8 +9,9 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.models import User
+from accounts.models import Family
 from accounts.permissions import IsAdminRole
+from accounts.scoping import visible_users
 
 from . import churn, metrics, prices, reports, sip
 from .models import (
@@ -73,6 +74,22 @@ def _owner_filter(request):
     return owner if owner and request.user.is_admin else None
 
 
+def _family_filter(request):
+    """The `family` query parameter, honoured only for super admins.
+
+    A family admin is pinned to their own family inside
+    `visible_investments`, so their request never needs to name one - and a
+    name they do send is ignored rather than trusted.
+    """
+    family = request.query_params.get("family")
+    return family if family and request.user.is_super_admin else None
+
+
+def _scope(request):
+    """Owner and family filters for the caller, as positional scope args."""
+    return _owner_filter(request), _family_filter(request)
+
+
 class InvestmentViewSet(viewsets.ModelViewSet):
     """Investments, scoped to what the caller is allowed to see.
 
@@ -83,7 +100,7 @@ class InvestmentViewSet(viewsets.ModelViewSet):
     throttle_scope = "write"
 
     def get_queryset(self):
-        queryset = reports.loaded(reports.visible_investments(self.request.user, _owner_filter(self.request)))
+        queryset = reports.loaded(reports.visible_investments(self.request.user, *_scope(self.request)))
         params = self.request.query_params
 
         category = params.get("category")
@@ -563,25 +580,41 @@ class SecuritySearchView(APIView):
 
 
 class DashboardView(APIView):
-    """Portfolio overview for the caller, or for one user when an admin asks."""
+    """Portfolio overview: the caller's own, one member's, or a whole family's."""
 
     def get(self, request):
-        owner_id = _owner_filter(request)
-        investments = list(reports.loaded(reports.visible_investments(request.user, owner_id)))
+        owner_id, family_id = _scope(request)
+        investments = list(
+            reports.loaded(reports.visible_investments(request.user, owner_id, family_id))
+        )
         pairs = reports.summarise_all(investments)
 
         scope_user = request.user
         if owner_id:
-            scope_user = User.objects.filter(pk=owner_id).first() or request.user
+            # Resolved through the scoped roster, so the name of a member the
+            # caller may not see never comes back in the payload.
+            scope_user = visible_users(request.user).filter(pk=owner_id).first() or request.user
+
+        family = None
+        if family_id:
+            family = Family.objects.filter(pk=family_id).first()
+        elif request.user.administers_family_id:
+            family = request.user.family
+
+        aggregate_view = request.user.is_admin and not owner_id
+        if aggregate_view:
+            scope_name = family.name if family else "All families"
+        else:
+            scope_name = scope_user.display_name or scope_user.username
 
         return Response(
             {
                 "scope": {
-                    "user_id": scope_user.id if owner_id or not request.user.is_admin else None,
-                    "user_name": (scope_user.display_name or scope_user.username)
-                    if owner_id or not request.user.is_admin
-                    else "All family members",
-                    "is_family_view": request.user.is_admin and not owner_id,
+                    "user_id": None if aggregate_view else scope_user.id,
+                    "user_name": scope_name,
+                    "is_family_view": aggregate_view,
+                    "family_id": family.id if family else None,
+                    "family_name": family.name if family else None,
                 },
                 "totals": reports.portfolio(pairs),
                 "categories": reports.by_category(pairs),
@@ -594,18 +627,28 @@ class DashboardView(APIView):
 class CategoryReportView(APIView):
     def get(self, request):
         pairs = reports.summarise_all(
-            reports.loaded(reports.visible_investments(request.user, _owner_filter(request)))
+            reports.loaded(reports.visible_investments(request.user, *_scope(request)))
         )
         return Response({"totals": reports.portfolio(pairs), "categories": reports.by_category(pairs)})
 
 
 class UserReportView(APIView):
-    """User-wise portfolio comparison. Admin only."""
+    """Member-wise portfolio comparison.
+
+    Scoped like every other read: a family admin compares only their own
+    household, a super admin compares everyone or one family via `?family=`.
+    Both the investments and the roster of users come from the scoping helpers
+    rather than from `.objects.all()`, so a family admin cannot see a member of
+    another family even as a zero row.
+    """
 
     permission_classes = [IsAdminRole]
 
     def get(self, request):
-        investments = list(reports.loaded(Investment.objects.all()))
+        family_id = _family_filter(request)
+        investments = list(
+            reports.loaded(reports.visible_investments(request.user, None, family_id))
+        )
         by_owner = {}
         for investment in investments:
             by_owner.setdefault(investment.owner_id, []).append(investment)
@@ -613,7 +656,7 @@ class UserReportView(APIView):
         rows = reports.by_user(
             [
                 (user, reports.summarise_all(by_owner.get(user.id, [])))
-                for user in User.objects.all()
+                for user in visible_users(request.user, family_id)
             ]
         )
         pairs = reports.summarise_all(investments)
@@ -629,7 +672,7 @@ class PerformanceReportView(APIView):
 
     def get(self, request):
         pairs = reports.summarise_all(
-            reports.loaded(reports.visible_investments(request.user, _owner_filter(request)))
+            reports.loaded(reports.visible_investments(request.user, *_scope(request)))
         )
         return Response(reports.performance(pairs))
 
@@ -642,7 +685,7 @@ class ChurnReportView(APIView):
 
     def get(self, request):
         investments = list(
-            reports.loaded(reports.visible_investments(request.user, _owner_filter(request)))
+            reports.loaded(reports.visible_investments(request.user, *_scope(request)))
         )
         pairs = reports.summarise_all(investments)
         return Response(churn.analyse(pairs))
@@ -650,7 +693,7 @@ class ChurnReportView(APIView):
 
 class HistoryReportView(APIView):
     def get(self, request):
-        investments = list(reports.loaded(reports.visible_investments(request.user, _owner_filter(request))))
+        investments = list(reports.loaded(reports.visible_investments(request.user, *_scope(request))))
         pairs = reports.summarise_all(investments)
         closed = [
             {

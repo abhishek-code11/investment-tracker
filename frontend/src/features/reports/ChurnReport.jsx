@@ -20,8 +20,11 @@ import {
  * which lots are about to turn long-term, which are already cheap to exit, and
  * where the portfolio has drifted into one name.
  */
-export function ChurnReport({ owner }) {
-  const load = useCallback((options) => reportsApi.churn({ owner }, options), [owner]);
+export function ChurnReport({ owner, family }) {
+  const load = useCallback(
+    (options) => reportsApi.churn({ owner, family }, options),
+    [owner, family],
+  );
   const { data, status, error, reload } = useResource(load);
   const [showAssumptions, setShowAssumptions] = useState(false);
 

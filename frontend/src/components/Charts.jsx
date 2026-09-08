@@ -8,11 +8,20 @@ import { currencyCompact, formatDate, percent, toNumber } from '../utils/format'
  * or a loss by accident.
  */
 export const CATEGORY_COLORS = {
-  STOCK: '#2a4fd7',
-  MUTUAL_FUND: '#6a4bc4',
-  FIXED_DEPOSIT: '#0e7c86',
-  GOLD: '#bd8412',
+  STOCK: 'var(--chart-1)',
+  MUTUAL_FUND: 'var(--chart-2)',
+  FIXED_DEPOSIT: 'var(--chart-3)',
+  GOLD: 'var(--chart-4)',
 };
+
+/** Ordered hues for anything without a fixed category (report rows, users). */
+export const SERIES_COLORS = [
+  'var(--chart-1)',
+  'var(--chart-2)',
+  'var(--chart-3)',
+  'var(--chart-4)',
+  'var(--chart-5)',
+];
 
 export function Donut({ slices, total, centerLabel, size = 148 }) {
   const positive = slices.filter((slice) => toNumber(slice.value) > 0);

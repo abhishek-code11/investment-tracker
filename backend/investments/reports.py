@@ -190,18 +190,36 @@ def monthly_activity(pairs, months=12, as_of=None):
     return [buckets[key] for key in sorted(buckets)]
 
 
-def visible_investments(user, owner_id=None):
+def visible_investments(user, owner_id=None, family_id=None):
     """The authorisation boundary for every read of investment data.
 
-    A member only ever sees their own rows; an admin may narrow to one user.
-    The requested owner id is a *filter*, never a grant.
+    Three scopes, widest last:
+
+    - a member sees their own rows;
+    - a family admin sees every row belonging to their own family, and cannot
+      address any other family however they ask;
+    - a super admin sees everything, optionally narrowed to one family.
+
+    Both requested ids are *filters*, never grants: the scope is established
+    first from who the caller is, and `owner_id` is applied afterwards so it can
+    only ever narrow what that scope already allowed. Asking for an owner in
+    someone else's family therefore yields an empty queryset - a 404 rather than
+    a 403, so no row's existence leaks.
     """
     queryset = Investment.objects.all()
-    if user.is_admin:
-        if owner_id:
-            queryset = queryset.filter(owner_id=owner_id)
+
+    if user.is_super_admin:
+        if family_id:
+            queryset = queryset.filter(owner__family_id=family_id)
+    elif user.administers_family_id:
+        # Pinned to their own family - a family_id from the request is ignored
+        # rather than honoured, so it cannot be used to step sideways.
+        queryset = queryset.filter(owner__family_id=user.administers_family_id)
     else:
         queryset = queryset.filter(owner=user)
+
+    if owner_id:
+        queryset = queryset.filter(owner_id=owner_id)
     return queryset
 
 

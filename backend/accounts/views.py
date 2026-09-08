@@ -4,13 +4,18 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from django.utils.decorators import method_decorator
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import User
-from .permissions import IsAdminRole
+from django.db.models import Count, Q
+
+from .models import Family, User
+from .permissions import IsAdminRole, IsSuperAdmin
+from .scoping import visible_families, visible_users
 from .serializers import (
+    FamilySerializer,
     LoginSerializer,
     PasswordChangeSerializer,
     PasswordResetSerializer,
@@ -66,16 +71,39 @@ class PasswordChangeView(APIView):
 
 
 class UserViewSet(viewsets.ModelViewSet):
-    """Admin-only user management.
+    """Admin user management, scoped to what the caller administers.
+
+    A family admin sees and edits only their own family; a super admin sees
+    every account and may filter by `?family=`. Because that scope is the
+    queryset, a family admin reaching for an id outside their family gets a
+    404 - the same no-existence-leak rule the investment routes follow.
 
     Accounts are never deleted - investments hang off them and financial
     history must survive. Deactivation is the off switch.
     """
 
     permission_classes = [IsAdminRole]
-    queryset = User.objects.all()
     http_method_names = ["get", "post", "patch", "head", "options"]
     throttle_scope = "write"
+
+    def get_queryset(self):
+        params = self.request.query_params
+        family_id = params.get("family")
+        queryset = visible_users(self.request.user, family_id if family_id else None)
+
+        # Applied after the scoping helper, so searching can only ever narrow
+        # what the caller was already allowed to see - never reach past it.
+        search = (params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(username__icontains=search)
+                | Q(display_name__icontains=search)
+                | Q(email__icontains=search)
+                | Q(first_name__icontains=search)
+                | Q(last_name__icontains=search)
+                | Q(family__name__icontains=search)
+            )
+        return queryset
 
     def get_serializer_class(self):
         if self.action == "create":
@@ -91,4 +119,48 @@ class UserViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         user.set_password(serializer.validated_data["new_password"])
         user.save(update_fields=["password"])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class FamilyViewSet(viewsets.ModelViewSet):
+    """Households.
+
+    Creating, renaming and retiring a family crosses tenancy, so it is super
+    admin only. A family admin may read their own family so the UI can name it,
+    which is why the read scope is a queryset rather than a blanket gate.
+    """
+
+    permission_classes = [IsAdminRole]
+    serializer_class = FamilySerializer
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+    throttle_scope = "write"
+
+    def get_queryset(self):
+        return visible_families(self.request.user).annotate(member_count=Count("members"))
+
+    def get_permissions(self):
+        if self.action in {"list", "retrieve"}:
+            return [IsAdminRole()]
+        return [IsSuperAdmin()]
+
+    def destroy(self, request, *args, **kwargs):
+        """Only an empty family can be removed.
+
+        Members carry investments, so deleting a populated family would either
+        orphan financial history or cascade it away. Move the members out first
+        - or deactivate the family, which is the reversible option.
+        """
+        family = self.get_object()
+        members = family.members.count()
+        if members:
+            raise ValidationError(
+                {
+                    "detail": (
+                        "This family still has %d member%s. Move them to another family "
+                        "first, or deactivate the family instead."
+                    )
+                    % (members, "" if members == 1 else "s")
+                }
+            )
+        family.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)

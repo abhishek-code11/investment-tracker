@@ -1,7 +1,8 @@
 # Investment Tracker
 
-A private, mobile-first investment tracker for one household. An admin manages the family's
-accounts and sees every portfolio; each family member signs in and sees only their own.
+A private, mobile-first investment tracker for one or many households. A super admin manages the
+families; each family has its own admin who sees that family's portfolios; every member signs in
+and sees only their own.
 
 Supports **stocks, mutual funds, fixed deposits and gold**, with purchases, partial sales,
 manual price marks, returns, holding periods, category reports and a family-wide admin view.
@@ -13,6 +14,7 @@ manual price marks, returns, holding periods, category reports and a family-wide
 - [Architecture](#architecture)
 - [Data model](#data-model)
 - [Authentication and authorisation](#authentication-and-authorisation)
+- [Look and feel](#look-and-feel)
 - [Financial calculations](#financial-calculations)
 - [Finding what you hold](#finding-what-you-hold)
 - [Live prices](#live-prices)
@@ -81,8 +83,13 @@ frontend/src/
 ## Data model
 
 ```
+Family
+ └─ name (unique) · notes · is_active · members via User.family
+
 User (accounts.User)
- └─ role: ADMIN | MEMBER · unique email · is_active is the on/off switch
+ ├─ role: SUPER_ADMIN | FAMILY_ADMIN | MEMBER
+ ├─ family → Family (nullable: a super admin need not belong to one)
+ └─ unique email · is_active is the on/off switch
 
 Investment                          the position a user holds
  ├─ owner, category, name, status, opened_on, closed_on, currency, notes
@@ -132,34 +139,96 @@ Financial data should not sit anywhere an XSS bug can read it, and this removes 
 refresh-token machinery. In development the Vite proxy makes the browser see one origin, so
 cookies behave exactly as they will in production behind a single domain.
 
+### Three roles
+
+| Role | Sees | Manages |
+|---|---|---|
+| **Member** | Their own investments | Their own investments |
+| **Family admin** | Every portfolio in **their** family | Members of their family, and their holdings |
+| **Super admin** | Every family, every portfolio | Families, and everyone in them |
+
+A family admin is scoped to exactly one household. They can add members to it, edit them, reset
+their passwords and record holdings on their behalf — and can do none of that, or even see that it
+exists, for any other family.
+
 Authorisation is a queryset filter rather than a per-view check:
 
 ```python
-def visible_investments(user, owner_id=None):
+def visible_investments(user, owner_id=None, family_id=None):
     queryset = Investment.objects.all()
-    if user.is_admin:
-        if owner_id:
-            queryset = queryset.filter(owner_id=owner_id)   # a filter, never a grant
+
+    if user.is_super_admin:
+        if family_id:
+            queryset = queryset.filter(owner__family_id=family_id)
+    elif user.administers_family_id:
+        # Pinned to their own family - a family_id from the request is ignored
+        # rather than honoured, so it cannot be used to step sideways.
+        queryset = queryset.filter(owner__family_id=user.administers_family_id)
     else:
         queryset = queryset.filter(owner=user)
+
+    if owner_id:
+        queryset = queryset.filter(owner_id=owner_id)   # a filter, never a grant
     return queryset
 ```
 
+**The scope comes from who is asking; an id in the request can only ever narrow it.** That
+ordering is the whole design: the caller's own scope is established first and `owner_id` is
+applied last, so an owner in someone else's family cannot widen anything — it just matches
+nothing. `accounts/scoping.py` does the same for accounts and families.
+
 Consequences, all covered by tests:
 
-- A member requesting another member's investment gets **404, not 403** — no existence leak.
-- Every detail route (`GET`, `PATCH`, `DELETE`, `sell/`, `buy/`, `valuations/`) resolves through
-  the same scoped queryset, so there is no route where the check could be forgotten.
+- A member requesting another member's investment, or a family admin requesting another family's,
+  gets **404, not 403** — no existence leak.
+- Every detail route (`GET`, `PATCH`, `DELETE`, `sell/`, `buy/`, `valuations/`, `refresh-price/`)
+  resolves through the same scoped queryset, so there is no route where the check could be
+  forgotten.
 - `owner` is set from `request.user` on create and is read-only thereafter. An `owner_id` in the
-  request body is honoured only for admins and ignored for everyone else.
-- `?owner=` narrows an admin's view; for a member it filters their own rows and returns nothing.
-- Admin-only endpoints (`/api/users/`, `/api/reports/users/`) sit behind `IsAdminRole`.
+  request body is honoured only for admins, and resolved through the *scoped* roster — so a
+  family admin cannot record a holding against another family's member.
+- `?owner=` narrows an admin's view. `?family=` narrows a **super** admin's; for a family admin it
+  is ignored, so naming another family gains them nothing.
+- Admin endpoints (`/api/users/`, `/api/families/`, `/api/reports/users/`) sit behind
+  `IsAdminRole`; creating or deleting a family additionally requires `IsSuperAdmin`.
+- A family admin cannot mint a super admin, plant a user in another family, promote themselves, or
+  move their own account out of their family.
 - Accounts are never deleted — investments hang off them. Deactivation is the off switch, and an
-  admin cannot deactivate or demote their own account.
+  admin cannot deactivate or demote their own account. A family with members cannot be deleted
+  either; move them out, or mark the family inactive.
 
 Passwords use Django's PBKDF2 hashing with a 10-character minimum plus the common-password and
 numeric-password validators. Login is throttled (10/min by default) and returns one message for
 both a wrong username and a wrong password, so accounts cannot be enumerated.
+
+---
+
+## Look and feel
+
+One design system, defined once as CSS custom properties in `frontend/src/styles.css`: a colour
+palette, a spacing rhythm, a type scale, an elevation set and five chart hues. Components are
+plain class names over those tokens, which is what keeps thirty screens consistent without a UI
+dependency — no component library, no CSS framework, no icon package (the icons are a handful of
+inline stroke SVGs).
+
+**Light, dark, or follow the system**, chosen from the header and remembered per browser. The
+*choice* is stored in `localStorage`; the *resolved* theme is stamped on `<html data-theme>`, and
+`index.html` repeats that resolution inline before the first paint so a dark-mode user never sees
+a white flash. Dark is a designed palette rather than an inversion: surfaces get lighter as they
+come forward, borders sit at low contrast, and the accent deepens so white button text still
+reads on it.
+
+Because everything is a token, both themes are checked rather than eyeballed. Every
+text-on-background pair in both palettes clears WCAG AA (4.5:1), and every interactive boundary —
+an empty input is identified by its border alone — clears 3:1. That is why `--border-strong` is a
+little heavier than current fashion: it is the contrast requirement, not a preference. Colour is
+never the only signal either, so a gain carries a sign and the word "Gain" or "Loss", and a state
+carries text as well as a hue.
+
+Layout is mobile-first: a bottom tab bar and single-column cards on a phone, a sidebar and tables
+from 900px. Wide tables scroll inside their own container so the page itself never does. Motion is
+short and purposeful — a sheet slides up, a dropdown fades in, a button settles 1px on press — and
+all of it collapses under `prefers-reduced-motion`.
 
 ---
 
@@ -344,12 +413,17 @@ GET    /api/auth/me/
 GET    /api/auth/csrf/             issues the CSRF cookie on boot
 POST   /api/auth/password/         change own password
 
-GET    /api/users/                 admin only
-POST   /api/users/                 admin creates a family member
-PATCH  /api/users/{id}/            admin edits role / status
+GET    /api/users/                 admin only; ?search= &family= (family is super admin only)
+POST   /api/users/                 admin creates a member (family admins: into their own family)
+PATCH  /api/users/{id}/            admin edits role / family / status
 POST   /api/users/{id}/reset-password/
 
-GET    /api/investments/           ?category &status &owner &search &ordering
+GET    /api/families/              admins; a family admin sees only their own
+POST   /api/families/              super admin only
+PATCH  /api/families/{id}/         super admin only
+DELETE /api/families/{id}/         super admin only, and only when it has no members
+
+GET    /api/investments/           ?category &status &owner &family &search &ordering
                                    &date_from &date_to &page
 POST   /api/investments/           position + detail + opening BUY, one transaction
 GET    /api/investments/{id}/      includes transactions and valuations
@@ -365,9 +439,9 @@ POST   /api/investments/{id}/refresh-price/ live price for one holding
 PATCH  /api/investments/{id}/transactions/{txn_id}/   correct a transaction
 DELETE /api/investments/{id}/transactions/{txn_id}/   remove a transaction
 
-GET    /api/dashboard/             ?owner (admin)
+GET    /api/dashboard/             ?owner (admin) &family (super admin)
 GET    /api/reports/categories/
-GET    /api/reports/users/         admin only
+GET    /api/reports/users/         admin only, scoped to the caller's family
 GET    /api/reports/history/
 GET    /api/reports/churn/
 GET    /api/reports/performance/
@@ -586,9 +660,14 @@ Then:
 
 ```bash
 python manage.py migrate
-python manage.py createsuperuser     # this becomes your admin account
+python manage.py createsuperuser     # this becomes your super admin account
 python manage.py runserver           # http://127.0.0.1:8000
 ```
+
+> **Upgrading an existing single-household install?** Just migrate. Everyone already registered is
+> put into one family called "My family" and the old `ADMIN` account becomes a `SUPER_ADMIN` — it
+> was already seeing every portfolio, so anything narrower would remove access it had yesterday.
+> Rename that family, add more, and reassign people from **Families** and **Members** in the app.
 
 > No PostgreSQL to hand? `DATABASE_URL=sqlite:///local.sqlite3` runs everything, including the
 > test suite. PostgreSQL is the supported target for anything real.
@@ -604,8 +683,20 @@ run with `DEBUG` off):
 
 ```bash
 python manage.py seed_demo
-# demo_admin / demo_alice / demo_bob, password: demo-password-123
 ```
+
+It builds two households so the roles are actually visible. Password for all of them is
+`demo-password-123`:
+
+| Account | Role | Sees |
+|---|---|---|
+| `demo_root` | Super admin | Every family |
+| `demo_admin` | Family admin | DEMO Sharma family |
+| `demo_iyer` | Family admin | DEMO Iyer family |
+| `demo_alice`, `demo_bob` | Members | Their own holdings (Sharma) |
+| `demo_meera`, `demo_ravi` | Members | Their own holdings (Iyer) |
+
+Re-running it is safe: it converges existing demo accounts onto that layout.
 
 ### Frontend
 
@@ -655,11 +746,11 @@ ever committed.
 ## Tests
 
 ```bash
-cd backend  && python manage.py test        # 89 tests
+cd backend  && python manage.py test        # 146 tests
 cd frontend && npm test                     # 31 tests
 ```
 
-**Backend — 89 tests.** Authentication (login by username and email, wrong password, disabled
+**Backend — 146 tests.** Authentication (login by username and email, wrong password, disabled
 account, hashing, anonymous access, logout). Authorisation, including every write route probed
 with someone else's id, `?owner=` escalation attempts and an `owner_id` planted in a create
 payload. Admin endpoints and self-lockout protection. The full investment lifecycle: create,
@@ -670,6 +761,15 @@ guarantee. A query-count test asserts the list endpoint stays at a fixed number 
 rows grow — the N+1 guard. Live pricing is covered with the network mocked (the suite must not
 depend on Yahoo being reachable): ticker mapping, decimal precision, previous-close fallback,
 404/429/outage handling, currency-mismatch refusal, partial success, and the ownership check.
+
+The family boundary has 57 of its own (`investments/tests/test_families.py`,
+`accounts/test_migration.py`): two households with holdings on both sides, then every detail and
+write route probed across the line; `?family=` and `?owner=` escalation attempts from a family
+admin and from a member; family-scoped user lists, user reports and dashboards; the role and
+family assignment rules (no self-promotion, no planting a user elsewhere, no minting a super
+admin, no moving your own account out); family creation and the refusal to delete a populated one;
+member search, including that searching another family's name or email address finds nothing; and
+the data migration that carries a single-household install forward.
 
 **Frontend — 31 tests.** INR digit grouping (₹1,25,000, not ₹125,000), signed amounts,
 percentages, timezone-safe date rendering. Form validation: future dates, non-positive amounts,

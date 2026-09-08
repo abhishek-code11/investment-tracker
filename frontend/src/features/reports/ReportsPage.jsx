@@ -3,10 +3,10 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { reports as reportsApi } from '../../api/endpoints';
 import { useResource } from '../../hooks/useResource';
 import { useAuth } from '../auth/AuthContext';
-import { OwnerFilter } from '../users/OwnerFilter';
+import { FamilyFilter, OwnerFilter } from '../users/OwnerFilter';
 import { ChurnReport } from './ChurnReport';
 import { PerformanceReport } from './PerformanceReport';
-import { BarList, CATEGORY_COLORS, Donut } from '../../components/Charts';
+import { BarList, CATEGORY_COLORS, Donut, SERIES_COLORS } from '../../components/Charts';
 import { Badge, Card, Delta, Skeleton, StatePanel } from '../../components/Ui';
 import {
   CATEGORY_LABELS,
@@ -23,6 +23,12 @@ export function ReportsPage() {
   const [params, setParams] = useSearchParams();
   const tab = params.get('tab') || 'categories';
   const [owner, setOwner] = useState(null);
+  const [family, setFamily] = useState(null);
+
+  const changeFamily = (next) => {
+    setFamily(next);
+    setOwner(null);
+  };
 
   const tabs = [
     { key: 'categories', label: 'Categories' },
@@ -50,19 +56,27 @@ export function ReportsPage() {
         ))}
       </div>
 
-      {isAdmin && tab !== 'users' && <OwnerFilter value={owner} onChange={setOwner} />}
+      {isAdmin && (
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <FamilyFilter value={family} onChange={changeFamily} />
+          {tab !== 'users' && <OwnerFilter value={owner} onChange={setOwner} family={family} />}
+        </div>
+      )}
 
-      {tab === 'categories' && <CategoryReport owner={owner} />}
-      {tab === 'performance' && <PerformanceReport owner={owner} />}
-      {tab === 'churn' && <ChurnReport owner={owner} />}
-      {tab === 'users' && isAdmin && <UserReport />}
-      {tab === 'history' && <HistoryReport owner={owner} />}
+      {tab === 'categories' && <CategoryReport owner={owner} family={family} />}
+      {tab === 'performance' && <PerformanceReport owner={owner} family={family} />}
+      {tab === 'churn' && <ChurnReport owner={owner} family={family} />}
+      {tab === 'users' && isAdmin && <UserReport family={family} />}
+      {tab === 'history' && <HistoryReport owner={owner} family={family} />}
     </div>
   );
 }
 
-function CategoryReport({ owner }) {
-  const load = useCallback((options) => reportsApi.categories({ owner }, options), [owner]);
+function CategoryReport({ owner, family }) {
+  const load = useCallback(
+    (options) => reportsApi.categories({ owner, family }, options),
+    [owner, family],
+  );
   const { data, status, error, reload } = useResource(load);
 
   if (status === 'loading' && !data) return <Skeleton count={3} height={130} />;
@@ -184,8 +198,11 @@ function CategoryReport({ owner }) {
   );
 }
 
-function UserReport() {
-  const load = useCallback((options) => reportsApi.users(options), []);
+// Members are the default, so only the admin roles are worth calling out here.
+const ROLE_SUFFIX = { SUPER_ADMIN: 'Super admin', FAMILY_ADMIN: 'Family admin' };
+
+function UserReport({ family }) {
+  const load = useCallback((options) => reportsApi.users(options, { family }), [family]);
   const { data, status, error, reload } = useResource(load);
 
   if (status === 'loading' && !data) return <Skeleton count={3} height={110} />;
@@ -221,7 +238,7 @@ function UserReport() {
               key: row.user_id,
               label: row.display_name,
               value: row.current_value,
-              color: ['#2a4fd7', '#6a4bc4', '#0e7c86', '#bd8412', '#8a5a3c'][index % 5],
+              color: SERIES_COLORS[index % SERIES_COLORS.length],
             }))}
         />
       </Card>
@@ -233,7 +250,9 @@ function UserReport() {
               <div>
                 <div style={{ fontWeight: 580 }}>
                   {row.display_name}
-                  {row.role === 'ADMIN' && <span className="faint"> · Admin</span>}
+                  {ROLE_SUFFIX[row.role] && (
+                    <span className="faint"> · {ROLE_SUFFIX[row.role]}</span>
+                  )}
                   {!row.is_active && (
                     <>
                       {' '}
@@ -266,8 +285,11 @@ function UserReport() {
   );
 }
 
-function HistoryReport({ owner }) {
-  const load = useCallback((options) => reportsApi.history({ owner }, options), [owner]);
+function HistoryReport({ owner, family }) {
+  const load = useCallback(
+    (options) => reportsApi.history({ owner, family }, options),
+    [owner, family],
+  );
   const { data, status, error, reload } = useResource(load);
 
   if (status === 'loading' && !data) return <Skeleton count={3} height={120} />;

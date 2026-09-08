@@ -6,6 +6,18 @@ import { Alert, Badge, Button, Card } from '../../components/Ui';
 import { TextInput } from '../../components/Field';
 import { formatDate } from '../../utils/format';
 
+const ROLE_LABELS = {
+  SUPER_ADMIN: 'Super admin',
+  FAMILY_ADMIN: 'Family admin',
+  MEMBER: 'Family member',
+};
+
+const ACCESS_LABELS = {
+  SUPER_ADMIN: 'Every family and every portfolio',
+  FAMILY_ADMIN: 'Your whole family',
+  MEMBER: 'Your own investments',
+};
+
 export function ProfilePage() {
   const { user, logout, isAdmin } = useAuth();
   const [form, setForm] = useState({ current_password: '', new_password: '', confirm: '' });
@@ -48,7 +60,7 @@ export function ProfilePage() {
             <h2 style={{ fontSize: 17, fontWeight: 620 }}>{user.display_name || user.username}</h2>
             <div className="faint">{user.email}</div>
           </div>
-          {isAdmin && <Badge tone="accent">Admin</Badge>}
+          {isAdmin && <Badge tone="accent">{ROLE_LABELS[user.role] || 'Admin'}</Badge>}
         </div>
         <dl style={{ marginTop: 12 }}>
           <div className="kv">
@@ -60,8 +72,16 @@ export function ProfilePage() {
             <dd>{formatDate(user.date_joined)}</dd>
           </div>
           <div className="kv">
-            <dt>Access</dt>
-            <dd>{isAdmin ? 'All family portfolios' : 'Your own investments'}</dd>
+            <dt>Family</dt>
+            <dd>{user.family_name || 'Not assigned'}</dd>
+          </div>
+          <div className="kv">
+            <dt>Role</dt>
+            <dd>{ROLE_LABELS[user.role] || 'Family member'}</dd>
+          </div>
+          <div className="kv">
+            <dt>Can see</dt>
+            <dd>{ACCESS_LABELS[user.role] || 'Your own investments'}</dd>
           </div>
         </dl>
       </Card>
