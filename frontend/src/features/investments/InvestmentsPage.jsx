@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { investments as investmentsApi } from '../../api/endpoints';
 import { useDebounced, useResource } from '../../hooks/useResource';
 import { useAuth } from '../auth/AuthContext';
@@ -14,7 +14,7 @@ const CATEGORY_FILTERS = [
   { value: 'STOCK', label: 'Stocks' },
   { value: 'MUTUAL_FUND', label: 'Mutual funds' },
   { value: 'FIXED_DEPOSIT', label: 'FDs' },
-  { value: 'GOLD', label: 'Gold' },
+  { value: 'GOLD', label: 'Commodities' },
 ];
 
 const STATUS_FILTERS = [
@@ -104,6 +104,13 @@ export function InvestmentsPage() {
           onRefreshed={reload}
         />
       )}
+      {results.length > 0 && (
+        <span className="faint">
+          Prices you keep by hand live on <Link to="/market-rates">Market rates</Link> — one rate
+          per market, applied across every holding on it.
+        </span>
+      )}
+
 
       <div className="stack-sm">
         <div className="prefix-wrap">

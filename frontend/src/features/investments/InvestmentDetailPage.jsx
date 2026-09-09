@@ -7,14 +7,22 @@ import { BackIcon, RefreshIcon } from '../../components/Icons';
 import { BuyModal, CloseModal, PriceModal, SellModal } from './ActionModals';
 import { DeleteTransactionModal, EditTransactionModal } from './TransactionModals';
 import { SipCard } from './SipCard';
-import { CATEGORY_SCHEMA } from './categorySchema';
+import { CATEGORY_SCHEMA, optionsOf } from './categorySchema';
 import {
   VALUATION_NOTES,
   currency,
   formatDate,
   percent,
   quantity as formatQuantity,
+  toneOf,
 } from '../../utils/format';
+
+/** The three measures, shortest useful gloss for a side-by-side. */
+const RETURN_BASES = [
+  { key: 'simple', label: 'Simple', hint: 'Gain over money in' },
+  { key: 'compound', label: 'Compound', hint: 'A year at a time' },
+  { key: 'xirr', label: 'XIRR', hint: 'By the dates money moved' },
+];
 
 const DETAIL_LABELS = {
   symbol: 'Symbol',
@@ -24,7 +32,6 @@ const DETAIL_LABELS = {
   amc: 'AMC',
   folio_number: 'Folio number',
   scheme_code: 'Scheme code',
-  symbol: 'Symbol',
   scheme_type: 'Scheme type',
   mode: 'Mode',
   sip_frequency: 'SIP frequency',
@@ -36,14 +43,16 @@ const DETAIL_LABELS = {
   maturity_date: 'Maturity date',
   payout_frequency: 'Interest payout',
   compounding_per_year: 'Compounding per year',
+  metal: 'Metal',
   form: 'Form',
-  unit: 'Unit',
+  unit: 'Measured in',
   purity: 'Purity',
 };
 
-const optionLabel = (category, field, value) => {
+const optionLabel = (category, field, value, detail) => {
   const definition = CATEGORY_SCHEMA[category]?.detail.find((item) => item.name === field);
-  return definition?.options?.find((option) => option.value === value)?.label ?? value;
+  if (!definition) return value;
+  return optionsOf(definition, detail)?.find((option) => option.value === value)?.label ?? value;
 };
 
 function Row({ label, children }) {
@@ -262,6 +271,23 @@ export function InvestmentDetailPage() {
           <Row label="Holding period">{m.holding_period.label}</Row>
           {m.valuation_date && <Row label="Price marked on">{formatDate(m.valuation_date)}</Row>}
         </dl>
+
+        {/* The same performance three ways. They are shown together rather than
+            behind a control because the gap between them is the useful part:
+            a wide one means the money went in at very different times. */}
+        {m.returns && (
+          <div className="stat-grid" style={{ marginTop: 14 }}>
+            {RETURN_BASES.map((item) => (
+              <div className="stat" key={item.key}>
+                <div className="stat-label">{item.label}</div>
+                <div className={`stat-value num tone-${toneOf(m.returns[item.key])}`}>
+                  {m.returns[item.key] === null ? '—' : percent(m.returns[item.key])}
+                </div>
+                <div className="faint">{item.hint}</div>
+              </div>
+            ))}
+          </div>
+        )}
       </Card>
 
       {investment.sip && (
@@ -308,7 +334,7 @@ export function InvestmentDetailPage() {
                     ? formatDate(value)
                     : key === 'interest_rate'
                       ? `${value}%`
-                      : optionLabel(investment.category, key, value)}
+                      : optionLabel(investment.category, key, value, investment.detail)}
                 </Row>
               ))}
             <Row label="Investment date">{formatDate(investment.opened_on)}</Row>
@@ -516,7 +542,7 @@ export function InvestmentDetailPage() {
       )}
       {dialog?.type === 'price' && (
         <PriceModal investment={investment} open onClose={() => setDialog(null)}
-          onDone={(updated) => applyUpdate(updated, 'Price updated.')} />
+          onDone={(updated, message) => applyUpdate(updated, message)} />
       )}
       {dialog?.type === 'close' && (
         <CloseModal investment={investment} open onClose={() => setDialog(null)}

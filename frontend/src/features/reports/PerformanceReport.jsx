@@ -4,6 +4,7 @@ import { reports as reportsApi } from '../../api/endpoints';
 import { useResource } from '../../hooks/useResource';
 import { Alert, Badge, Card, Skeleton, StatePanel } from '../../components/Ui';
 import { SelectInput } from '../../components/Field';
+import { groupReturns } from '../../utils/returns';
 import { CATEGORY_COLORS } from '../../components/Charts';
 import {
   CATEGORY_LABELS,
@@ -39,6 +40,24 @@ const SORTS = [
  * than once — a SIP especially — the purchase view is the truthful one, because
  * each instalment has its own holding period and its own return.
  */
+const BASIS_KEY = 'it-return-basis';
+const BASES = ['simple', 'compound', 'xirr'];
+
+function readBasis() {
+  try {
+    const stored = localStorage.getItem(BASIS_KEY);
+    return BASES.includes(stored) ? stored : 'simple';
+  } catch {
+    return 'simple';
+  }
+}
+
+/** The figure for the chosen measure, or null when it cannot honestly be given. */
+const rateOf = (row, basis) => {
+  const value = row.returns?.[basis];
+  return value === undefined ? null : value;
+};
+
 export function PerformanceReport({ owner, family }) {
   const load = useCallback(
     (options) => reportsApi.performance({ owner, family }, options),
@@ -50,6 +69,18 @@ export function PerformanceReport({ owner, family }) {
   const [category, setCategory] = useState('');
   const [sort, setSort] = useState('return_desc');
   const [byLot, setByLot] = useState(false);
+  const [basis, setBasis] = useState(readBasis);
+
+  // Which measure you read returns by is a standing preference, not a per-visit
+  // decision - somebody who thinks in XIRR thinks in XIRR next week too.
+  const chooseBasis = (next) => {
+    setBasis(next);
+    try {
+      localStorage.setItem(BASIS_KEY, next);
+    } catch {
+      /* private mode: the choice still holds for this session */
+    }
+  };
 
   const rows = useMemo(() => {
     if (!data) return [];
@@ -63,8 +94,10 @@ export function PerformanceReport({ owner, family }) {
         (!category || row.category === category),
     );
     const comparators = {
-      return_desc: (a, b) => toNumber(b.return_pct) - toNumber(a.return_pct),
-      return_asc: (a, b) => toNumber(a.return_pct) - toNumber(b.return_pct),
+      // Sorting follows whichever measure is on screen, so "best first" means
+      // best by the number the user is actually reading.
+      return_desc: (a, b) => toNumber(rateOf(b, basis)) - toNumber(rateOf(a, basis)),
+      return_asc: (a, b) => toNumber(rateOf(a, basis)) - toNumber(rateOf(b, basis)),
       value_desc: (a, b) => toNumber(b.current_value) - toNumber(a.current_value),
       age_desc: (a, b) => b.holding_period.days - a.holding_period.days,
       age_asc: (a, b) => a.holding_period.days - b.holding_period.days,
@@ -82,13 +115,51 @@ export function PerformanceReport({ owner, family }) {
     ? rows.filter((row) => (row.holding_buckets || []).length > 1).length
     : 0;
 
-  const invested = rows.reduce((total, row) => total + toNumber(row.invested), 0);
-  const value = rows.reduce((total, row) => total + toNumber(row.current_value), 0);
-  const gain = rows.reduce((total, row) => total + toNumber(row.total_gain), 0);
-  const groupReturn = invested ? (gain / invested) * 100 : null;
+  const basisMeta = (data.return_bases || []).find((item) => item.key === basis);
+  const basisLabel = basisMeta?.label || 'Return';
+
+  // Subtotals for whatever the user has filtered to. The server cannot supply
+  // these without a round trip per dropdown change, so it ships each row's cash
+  // flows and its own formulas are re-applied here - see utils/returns.js. With
+  // no filter set the result equals the server's own portfolio figure, and that
+  // equality is what keeps the exception honest.
+  const group = useMemo(
+    () => groupReturns(rows, { asOf: data.as_of, floorDays: data.annualise_floor_days }),
+    [rows, data.as_of, data.annualise_floor_days],
+  );
+  const { invested, value, gain } = group;
+  const groupReturn = group[basis];
+
+  const portfolio = data.portfolio?.returns;
 
   return (
     <>
+      {portfolio && (
+        <Card className="card-tight">
+          <div className="row-between" style={{ gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <strong style={{ fontSize: 14 }}>Whole portfolio</strong>
+              <div className="faint">
+                Every holding, unfiltered — a rate cannot be averaged across a subset.
+              </div>
+            </div>
+            <div className="row" style={{ gap: 18 }}>
+              {(data.return_bases || []).map((item) => (
+                <div key={item.key}>
+                  <div className="stat-label">{item.label}</div>
+                  <div
+                    className={`num tone-${toneOf(portfolio[item.key])}`}
+                    style={{ fontWeight: 620, fontSize: 15 }}
+                  >
+                    {portfolio[item.key] === null ? '—' : percent(portfolio[item.key])}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </Card>
+      )}
+
       <Card>
         <div className="stack-sm">
           <SelectInput
@@ -111,6 +182,16 @@ export function PerformanceReport({ owner, family }) {
             value={sort}
             onChange={(event) => setSort(event.target.value)}
             options={SORTS}
+          />
+          <SelectInput
+            label="Return measured as"
+            value={basis}
+            onChange={(event) => chooseBasis(event.target.value)}
+            options={(data.return_bases || []).map((item) => ({
+              value: item.key,
+              label: item.label,
+            }))}
+            hint={(data.return_bases || []).find((item) => item.key === basis)?.note}
           />
 
           <div className="chips" role="group" aria-label="Row detail">
@@ -155,7 +236,7 @@ export function PerformanceReport({ owner, family }) {
           <div className="stat-value num">{currency(value)}</div>
         </div>
         <div className="stat">
-          <div className="stat-label">Return</div>
+          <div className="stat-label">Return ({basisLabel.toLowerCase()})</div>
           <div className={`stat-value num tone-${toneOf(gain)}`}>
             {groupReturn === null ? '—' : percent(groupReturn)}
           </div>
@@ -180,7 +261,12 @@ export function PerformanceReport({ owner, family }) {
           {/* Phones: cards. Wide screens: a table. */}
           <div className="rows rows-mobile">
             {rows.map((row) => (
-              <PerformanceCard key={row.id ?? row.investment_id} row={row} byLot={byLot} />
+              <PerformanceCard
+                key={row.id ?? row.investment_id}
+                row={row}
+                byLot={byLot}
+                basis={basis}
+              />
             ))}
           </div>
 
@@ -193,8 +279,8 @@ export function PerformanceReport({ owner, family }) {
                   <th className="align-right">Invested</th>
                   <th className="align-right">Value</th>
                   <th className="align-right">Gain</th>
-                  <th className="align-right">Return</th>
-                  <th className="align-right">Per year</th>
+                  <th className="align-right">{basisLabel}</th>
+                  <th className="align-right">{basis === 'simple' ? 'XIRR' : 'Simple'}</th>
                 </tr>
               </thead>
               <tbody>
@@ -236,10 +322,14 @@ export function PerformanceReport({ owner, family }) {
                         {currency(row.total_gain)}
                       </td>
                       <td className={`align-right num tone-${tone}`} style={{ fontWeight: 600 }}>
-                        {percent(row.return_pct)}
+                        {rateOf(row, basis) === null ? '—' : percent(rateOf(row, basis))}
                       </td>
                       <td className="align-right num muted">
-                        {row.annualised_pct === null ? '—' : percent(row.annualised_pct)}
+                        {basis === 'simple'
+                          ? row.returns?.xirr === null
+                            ? '—'
+                            : percent(row.returns?.xirr)
+                          : percent(row.returns?.simple)}
                       </td>
                     </tr>
                   );
@@ -249,9 +339,9 @@ export function PerformanceReport({ owner, family }) {
           </div>
 
           <p className="faint">
-            “Per year” is the compound annual rate, which is what makes a 3-month and a 3-year
-            holding comparable. It is left blank under three months, where annualising a short
-            run turns noise into a headline.
+            {basisMeta?.note}{' '}
+            {basis !== 'simple' &&
+              `Left blank under ${data.annualise_floor_days} days, where annualising a short run turns noise into a headline.`}
           </p>
         </>
       )}
@@ -270,7 +360,7 @@ function heldLabel(row, byLot) {
   return `${row.shortest_hold.label} – ${row.holding_period.label}`;
 }
 
-function PerformanceCard({ row, byLot }) {
+function PerformanceCard({ row, byLot, basis }) {
   const tone = toneOf(row.total_gain);
   return (
     <Link
@@ -296,10 +386,14 @@ function PerformanceCard({ row, byLot }) {
         </div>
         <div style={{ textAlign: 'right', flex: '0 0 auto' }}>
           <div className={`num tone-${tone}`} style={{ fontWeight: 640, fontSize: 17 }}>
-            {percent(row.return_pct)}
+            {rateOf(row, basis) === null ? '—' : percent(rateOf(row, basis))}
           </div>
-          {row.annualised_pct !== null && (
-            <div className="faint">{percent(row.annualised_pct)} a year</div>
+          {basis === 'simple' ? (
+            row.returns?.xirr !== null && (
+              <div className="faint">{percent(row.returns?.xirr)} XIRR</div>
+            )
+          ) : (
+            <div className="faint">{percent(row.returns?.simple)} simple</div>
           )}
         </div>
       </div>

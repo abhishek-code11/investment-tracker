@@ -29,7 +29,12 @@ class Category(models.TextChoices):
     STOCK = "STOCK", "Stocks"
     MUTUAL_FUND = "MUTUAL_FUND", "Mutual funds"
     FIXED_DEPOSIT = "FIXED_DEPOSIT", "Fixed deposits"
-    GOLD = "GOLD", "Gold"
+    # Stored as GOLD because that is what is already in the rows; it now covers
+    # any metal, which is what `GoldDetail.metal` says.
+    #   ponytail: value and label disagree. Renaming the value means a data
+    #   migration plus renaming GoldDetail / gold_detail / DETAIL_ACCESSORS for
+    #   no functional gain - do it if a third detail model ever joins them.
+    GOLD = "GOLD", "Commodities"
 
 
 class Status(models.TextChoices):
@@ -313,10 +318,22 @@ class FixedDepositDetail(models.Model):
         ]
 
 
+class Metal(models.TextChoices):
+    """Which metal a commodity holding is.
+
+    The whole valuation path is per-gram of a stated purity, and that is the
+    same arithmetic for every metal - only the spot ticker differs. So adding
+    one is this line plus a ticker in `prices.SPOT_TICKERS`.
+    """
+
+    GOLD = "GOLD", "Gold"
+    SILVER = "SILVER", "Silver"
+
+
 class GoldForm(models.TextChoices):
-    PHYSICAL = "PHYSICAL", "Physical gold"
-    DIGITAL = "DIGITAL", "Digital gold"
-    ETF = "ETF", "Gold ETF"
+    PHYSICAL = "PHYSICAL", "Physical"
+    DIGITAL = "DIGITAL", "Digital"
+    ETF = "ETF", "ETF"
     SGB = "SGB", "Sovereign gold bond"
 
 
@@ -326,9 +343,12 @@ class GoldUnit(models.TextChoices):
 
 
 class GoldDetail(models.Model):
+    """A commodity holding: gold or silver, in whatever form it is held."""
+
     investment = models.OneToOneField(
         Investment, on_delete=models.CASCADE, primary_key=True, related_name="gold_detail"
     )
+    metal = models.CharField(max_length=10, choices=Metal.choices, default=Metal.GOLD)
     form = models.CharField(max_length=10, choices=GoldForm.choices, default=GoldForm.PHYSICAL)
     unit = models.CharField(max_length=6, choices=GoldUnit.choices, default=GoldUnit.GRAM)
     purity = models.CharField(max_length=20, blank=True, help_text="e.g. 24K, 22K")
@@ -340,6 +360,11 @@ class GoldDetail(models.Model):
     @property
     def is_listed(self):
         return self.form in {GoldForm.ETF, GoldForm.SGB} and bool(self.symbol)
+
+    @property
+    def is_weighed(self):
+        """Held by weight, so it is priced off a per-gram market rate."""
+        return self.form in {GoldForm.PHYSICAL, GoldForm.DIGITAL} and self.unit == GoldUnit.GRAM
 
     def save(self, *args, **kwargs):
         # Normalised here too: the server is the authority on stored shape.

@@ -26,7 +26,12 @@ def loaded(queryset):
         "fixed_deposit_detail",
         "gold_detail",
     ).prefetch_related(
-        Prefetch("transactions", queryset=Transaction.objects.order_by("txn_date", "id")),
+        # `source_lot` is followed by the churn report to date each sale's units;
+        # joining it here keeps that a fixed query count rather than one per sale.
+        Prefetch(
+            "transactions",
+            queryset=Transaction.objects.select_related("source_lot").order_by("txn_date", "id"),
+        ),
         Prefetch("valuations", queryset=Valuation.objects.order_by("-as_of", "-id")),
     )
 
@@ -35,9 +40,40 @@ def summarise_all(investments, as_of=None):
     return [(inv, metrics.summarise(inv, as_of=as_of)) for inv in investments]
 
 
-def portfolio(pairs):
+def investment_flows(investment, summary, as_of):
+    """One holding's dated cash flows, with what closing it today would return."""
+    flows = metrics.transaction_flows(
+        [t for t in investment.transactions.all() if t.txn_date <= as_of], as_of
+    )
+    terminal = metrics.money(summary["current_value"] + summary["income_received"])
+    if terminal > 0:
+        flows.append((as_of, terminal))
+    return flows
+
+
+def merged_flows(pairs, as_of=None):
+    """Every holding's cash flows in one series.
+
+    A portfolio XIRR has to be re-solved over the combined flows: rates are not
+    averages and cannot be added up, so summing per-holding figures would give
+    a number that belongs to no portfolio.
+    """
+    as_of = as_of or date.today()
+    flows = []
+    for investment, summary in pairs:
+        flows.extend(investment_flows(investment, summary, as_of))
+    return flows
+
+
+def portfolio(pairs, as_of=None):
+    as_of = as_of or date.today()
     summaries = [summary for _, summary in pairs]
-    totals = metrics.portfolio_totals(summaries)
+    earliest = min((inv.opened_on for inv, _ in pairs), default=as_of)
+    totals = metrics.portfolio_totals(
+        summaries,
+        flows=merged_flows(pairs, as_of),
+        days=(as_of - earliest).days,
+    )
     totals["active_count"] = sum(1 for inv, _ in pairs if inv.status == Status.ACTIVE)
     totals["closed_count"] = sum(1 for inv, _ in pairs if inv.status != Status.ACTIVE)
     totals["investment_count"] = len(pairs)
@@ -242,19 +278,6 @@ def bucket_for(days):
     return HOLDING_BUCKETS[-1][0]
 
 
-def annualised_pct(cost, value, days):
-    """Compound annual growth. Meaningless over a few weeks, so short holdings
-    return None rather than an eye-catching but misleading number."""
-    if days < 90 or cost <= 0 or value <= 0:
-        return None
-    growth = Decimal(value) / Decimal(cost)
-    years = Decimal(days) / Decimal("365")
-    try:
-        return ((growth ** (1 / years) - 1) * Decimal("100")).quantize(Decimal("0.01"))
-    except (ArithmeticError, ValueError):
-        return None
-
-
 BUCKET_ORDER = {key: index for index, (key, _, _, _) in enumerate(HOLDING_BUCKETS)}
 
 
@@ -304,7 +327,23 @@ def performance(pairs, as_of=None):
                             if cost
                             else None
                         ),
-                        "annualised_pct": annualised_pct(cost, value, period["days"]),
+                        "annualised_pct": metrics.annualised_pct(cost, value, period["days"]),
+                        # One lot is one purchase, so its XIRR and its CAGR are
+                        # the same figure by construction - there is only one
+                        # date money went in. Both are offered anyway, so the
+                        # basis selector does not have to special-case lots.
+                        "returns": metrics.returns(
+                            cost,
+                            gain,
+                            value,
+                            period["days"],
+                            [(lot["txn"].txn_date, -cost), (as_of, value)],
+                        ),
+                        # The inputs, not just the answers: a rate cannot be
+                        # averaged, so a subtotal over whatever the user has
+                        # filtered to has to be re-solved from the flows.
+                        "compound_value": value,
+                        "flows": [[lot["txn"].txn_date, -cost], [as_of, value]],
                         "valuation_source": summary["valuation_source"],
                         "purchases": 1,
                     }
@@ -342,11 +381,20 @@ def performance(pairs, as_of=None):
                 "current_value": summary["current_value"],
                 "total_gain": summary["total_gain"],
                 "return_pct": summary["return_pct"],
-                "annualised_pct": annualised_pct(
+                "annualised_pct": metrics.annualised_pct(
                     summary["total_invested"],
                     summary["current_value"] + summary["realized_gain"] + summary["income_received"],
                     held_days,
                 ),
+                # Computed in `summarise` from this holding's own dated flows.
+                "returns": summary["returns"],
+                "compound_value": metrics.money(
+                    summary["current_value"] + summary["realized_gain"]
+                    + summary["income_received"]
+                ),
+                "flows": [
+                    [when, amount] for when, amount in investment_flows(investment, summary, as_of)
+                ],
                 "valuation_source": summary["valuation_source"],
                 "units_held": summary["units_held"],
                 "purchases": sum(
@@ -358,6 +406,12 @@ def performance(pairs, as_of=None):
 
     return {
         "as_of": as_of,
+        # The whole-portfolio figures, solved over every holding's flows. A
+        # filtered subset cannot have its own XIRR without a round trip, so the
+        # client shows these unfiltered and labels them as such.
+        "portfolio": portfolio(pairs, as_of=as_of),
+        "return_bases": metrics.RETURN_BASES,
+        "annualise_floor_days": metrics.MIN_ANNUALISE_DAYS,
         "buckets": [
             {"key": key, "label": label, "from_days": low, "to_days": high}
             for key, label, low, high in HOLDING_BUCKETS

@@ -1,4 +1,5 @@
 import { CATEGORY_SCHEMA } from './categorySchema';
+import { perUnitRate, quotedByWeight } from './commodityRate';
 import { today } from '../../utils/format';
 
 /**
@@ -102,6 +103,10 @@ export function validateInvestment(form, { category, editing = false }) {
 export function buildCreatePayload(form, category) {
   const schema = CATEGORY_SCHEMA[category];
   const detail = { ...form.detail };
+  // Gold is quoted per 10 grams but recorded per gram - convert on the way out,
+  // so the ledger never sees a rate ten times what was paid.
+  const rate = (value) =>
+    quotedByWeight(category, detail) ? perUnitRate(value, form.rateBasis) : String(value);
   schema.detail.forEach((field) => {
     if (field.uppercase && detail[field.name]) detail[field.name] = detail[field.name].toUpperCase();
     if (isBlank(detail[field.name]) && !field.required) delete detail[field.name];
@@ -143,10 +148,10 @@ export function buildCreatePayload(form, category) {
     purchase: {
       txn_date: form.opened_on,
       quantity: String(form.quantity),
-      price_per_unit: String(form.price),
+      price_per_unit: rate(form.price),
       charges: String(form.charges || '0'),
     },
-    ...(isBlank(form.currentPrice) ? {} : { current_price: String(form.currentPrice) }),
+    ...(isBlank(form.currentPrice) ? {} : { current_price: rate(form.currentPrice) }),
   };
 }
 

@@ -5,7 +5,56 @@ import { Modal } from '../../components/Modal';
 import { Alert, Button } from '../../components/Ui';
 import { DateInput, NumberInput, SelectInput, TextInput } from '../../components/Field';
 import { currency, formatDate, quantity as formatQuantity, today, toNumber } from '../../utils/format';
+import {
+  RATE_BASIS_OPTIONS,
+  defaultRateBasis,
+  perUnitRate,
+  quotedByWeight,
+  rateLabel,
+  toQuoted,
+  weightLabel,
+} from './commodityRate';
 import { hasErrors, validateTrade } from './validation';
+
+/**
+ * The rate basis for a commodity holding, for the modals that take a rate.
+ *
+ * The ledger stores a price per gram; a jeweller quotes per 10 g. Every place
+ * that accepts a rate has to convert, or one holding ends up with purchase lots
+ * a factor of ten apart - which is worse than either convention on its own.
+ */
+function useGoldRate(investment, { seed = null } = {}) {
+  const byWeight = quotedByWeight(investment.category, investment.detail);
+  const [basis, setBasis] = useState(() =>
+    byWeight ? defaultRateBasis(investment.detail) : '1',
+  );
+
+  return {
+    byWeight,
+    basis,
+    /** A rate the user typed, in the per-gram terms the ledger stores. */
+    toPerUnit: (value) => (byWeight ? perUnitRate(value, basis) : String(value)),
+    /** A stored per-gram rate, in the basis now selected. */
+    seeded: byWeight && seed ? toQuoted(seed, basis) : seed || '',
+    label: (base) => (byWeight ? rateLabel(base, basis) : base),
+    quantityLabel: (base) =>
+      investment.category === 'GOLD' ? weightLabel(investment.detail) : base,
+    hint: (value) => {
+      if (!byWeight || basis === '1') return undefined;
+      const per = perUnitRate(value, basis);
+      return per ? `Works out to ${currency(per, { paise: true })} per gram.` : undefined;
+    },
+    control: byWeight ? (
+      <SelectInput
+        label="Rate quoted"
+        options={RATE_BASIS_OPTIONS}
+        value={basis}
+        onChange={(event) => setBasis(event.target.value)}
+        hint="Enter the rate exactly as you were quoted it."
+      />
+    ) : null,
+  };
+}
 
 /**
  * Record a further purchase, or a SIP instalment.
@@ -23,6 +72,7 @@ export function BuyModal({ investment, open, onClose, onDone, initial = null }) 
     notes: initial?.notes ?? '',
   });
   const [errors, setErrors] = useState({});
+  const gold = useGoldRate(investment);
   const action = useSubmit((payload) => investmentsApi.buy(investment.id, payload));
 
   const set = (name) => (event) => {
@@ -38,13 +88,21 @@ export function BuyModal({ investment, open, onClose, onDone, initial = null }) 
     setErrors(found);
     if (hasErrors(found)) return;
     try {
-      onDone(await action.submit({ ...form, charges: form.charges || '0' }));
+      onDone(
+        await action.submit({
+          ...form,
+          charges: form.charges || '0',
+          price_per_unit: gold.toPerUnit(form.price_per_unit),
+        }),
+      );
     } catch {
       /* surfaced below */
     }
   };
 
-  const total = toNumber(form.quantity) * toNumber(form.price_per_unit) + toNumber(form.charges);
+  const total =
+    toNumber(form.quantity) * toNumber(gold.toPerUnit(form.price_per_unit)) +
+    toNumber(form.charges);
 
   return (
     <Modal
@@ -61,10 +119,12 @@ export function BuyModal({ investment, open, onClose, onDone, initial = null }) 
         {action.error && <Alert>{action.error}</Alert>}
         <DateInput label="Purchase date" required max={today()} value={form.txn_date}
           error={errors.txn_date || action.fieldErrors.txn_date} onChange={set('txn_date')} />
+        {gold.control}
         <div className="grid-2">
-          <NumberInput label="Quantity" required decimals={4} value={form.quantity}
+          <NumberInput label={gold.quantityLabel('Quantity')} required decimals={4} value={form.quantity}
             error={errors.quantity || action.fieldErrors.quantity} onChange={set('quantity')} />
-          <NumberInput label="Price per unit" prefix="₹" required decimals={4} value={form.price_per_unit}
+          <NumberInput label={gold.label('Price per unit')} prefix="₹" required decimals={4}
+            value={form.price_per_unit} hint={gold.hint(form.price_per_unit)}
             error={errors.price_per_unit || action.fieldErrors.price_per_unit} onChange={set('price_per_unit')} />
         </div>
         <NumberInput label="Charges" prefix="₹" decimals={2} value={form.charges}
@@ -109,6 +169,7 @@ export function SellModal({ investment, open, onClose, onDone, initialLot = null
     notes: initial?.notes ?? '',
   });
   const [errors, setErrors] = useState({});
+  const gold = useGoldRate(investment);
   const action = useSubmit((payload) => investmentsApi.sell(investment.id, payload));
 
   const set = (name) => (event) => {
@@ -143,6 +204,7 @@ export function SellModal({ investment, open, onClose, onDone, initialLot = null
         await action.submit({
           ...form,
           charges: form.charges || '0',
+          price_per_unit: gold.toPerUnit(form.price_per_unit),
           ...(lotId ? { lot: Number(lotId) } : {}),
         }),
       );
@@ -151,7 +213,8 @@ export function SellModal({ investment, open, onClose, onDone, initialLot = null
     }
   };
 
-  const proceeds = toNumber(form.quantity) * toNumber(form.price_per_unit) - toNumber(form.charges);
+  const salePrice = toNumber(gold.toPerUnit(form.price_per_unit));
+  const proceeds = toNumber(form.quantity) * salePrice - toNumber(form.charges);
   const costPerUnit = selectedLot
     ? toNumber(selectedLot.amount) / toNumber(selectedLot.quantity)
     : toNumber(investment.metrics.average_cost);
@@ -215,27 +278,31 @@ export function SellModal({ investment, open, onClose, onDone, initialLot = null
             hint="What the bank actually credited, after any penalty or TDS."
           />
         ) : (
-          <div className="grid-2">
-            <NumberInput
-              label="Quantity to sell"
-              required
-              decimals={4}
-              max={sellable}
-              value={form.quantity}
-              error={errors.quantity || action.fieldErrors.quantity}
-              onChange={set('quantity')}
-              hint={`Up to ${formatQuantity(sellable)}`}
-            />
-            <NumberInput
-              label="Sale price per unit"
-              prefix="₹"
-              required
-              decimals={4}
-              value={form.price_per_unit}
-              error={errors.price_per_unit || action.fieldErrors.price_per_unit}
-              onChange={set('price_per_unit')}
-            />
-          </div>
+          <>
+            {gold.control}
+            <div className="grid-2">
+              <NumberInput
+                label={gold.quantityLabel('Quantity to sell')}
+                required
+                decimals={4}
+                max={sellable}
+                value={form.quantity}
+                error={errors.quantity || action.fieldErrors.quantity}
+                onChange={set('quantity')}
+                hint={`Up to ${formatQuantity(sellable)}`}
+              />
+              <NumberInput
+                label={gold.label('Sale price per unit')}
+                prefix="₹"
+                required
+                decimals={4}
+                value={form.price_per_unit}
+                hint={gold.hint(form.price_per_unit)}
+                error={errors.price_per_unit || action.fieldErrors.price_per_unit}
+                onChange={set('price_per_unit')}
+              />
+            </div>
+          </>
         )}
 
         <NumberInput label="Charges" prefix="₹" decimals={2} value={form.charges}
@@ -279,9 +346,22 @@ export function SellModal({ investment, open, onClose, onDone, initialLot = null
   );
 }
 
-/** Manually mark the current price. */
+/**
+ * What the mark actually reached, in the server's own words.
+ *
+ * The grouping is the server's to decide, so the message is built from what it
+ * reports rather than from a guess made here.
+ */
+function markedMessage(updated) {
+  const marked = updated?.marked;
+  if (!marked || !marked.count || marked.count < 2) return 'Price updated.';
+  return `${marked.group_label} set for ${marked.count} holdings: ${marked.holdings.join(', ')}.`;
+}
+
+/** Manually mark the current price - across every holding on the same market. */
 export function PriceModal({ investment, open, onClose, onDone }) {
-  const [form, setForm] = useState({ as_of: today(), price_per_unit: investment.metrics.current_price || '' });
+  const gold = useGoldRate(investment, { seed: investment.metrics.current_price });
+  const [form, setForm] = useState({ as_of: today(), price_per_unit: gold.seeded });
   const [errors, setErrors] = useState({});
   const action = useSubmit((payload) => investmentsApi.mark(investment.id, payload));
 
@@ -295,27 +375,41 @@ export function PriceModal({ investment, open, onClose, onDone }) {
     setErrors(found);
     if (hasErrors(found)) return;
     try {
-      onDone(await action.submit(form));
+      const updated = await action.submit({
+        ...form,
+        price_per_unit: gold.toPerUnit(form.price_per_unit),
+      });
+      onDone(updated, markedMessage(updated));
     } catch {
       /* surfaced below */
     }
   };
 
-  const value = toNumber(form.price_per_unit) * toNumber(investment.metrics.units_held);
+  const value =
+    toNumber(gold.toPerUnit(form.price_per_unit)) * toNumber(investment.metrics.units_held);
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="Update current price"
-      description="Version 1 uses prices you enter. Each mark is kept, so the value history stays honest."
+      description="Every mark is kept, so the value history stays honest."
     >
       <form onSubmit={onSubmit} className="stack" noValidate>
         {action.error && <Alert>{action.error}</Alert>}
+        {/* A rate belongs to a market, not to one holding. Say so before the
+            save rather than letting it come as a surprise afterwards. */}
+        <Alert tone="info">
+          {gold.byWeight
+            ? 'This is the rate for the metal, so it applies to every holding of it — each scaled by its own purity.'
+            : 'This applies to every holding priced off the same market.'}
+        </Alert>
         <DateInput label="As of" required max={today()} value={form.as_of}
           error={errors.as_of || action.fieldErrors.as_of}
           onChange={(event) => setForm({ ...form, as_of: event.target.value })} />
-        <NumberInput label="Price per unit" prefix="₹" required decimals={4} value={form.price_per_unit}
+        {gold.control}
+        <NumberInput label={gold.label('Price per unit')} prefix="₹" required decimals={4}
+          value={form.price_per_unit} hint={gold.hint(form.price_per_unit)}
           error={errors.price_per_unit || action.fieldErrors.price_per_unit}
           onChange={(event) => setForm({ ...form, price_per_unit: event.target.value })} />
         {value > 0 && (

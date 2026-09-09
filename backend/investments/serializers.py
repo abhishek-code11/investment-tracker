@@ -72,12 +72,21 @@ class FixedDepositDetailSerializer(serializers.ModelSerializer):
             "compounding_per_year",
         ]
 
+    #: No deposit runs longer than this. The point is not the exact bound - it is
+    #: that a mistyped year (2400 for 2040) is a typo, and compounding a
+    #: principal across four centuries produces a figure no column can hold.
+    MAX_TENURE_DAYS = 365 * 50
+
     def validate(self, attrs):
         start = attrs.get("start_date") or getattr(self.instance, "start_date", None)
         maturity = attrs.get("maturity_date") or getattr(self.instance, "maturity_date", None)
         if start and maturity and maturity <= start:
             raise serializers.ValidationError(
                 {"maturity_date": "Maturity date must be after the start date."}
+            )
+        if start and maturity and (maturity - start).days > self.MAX_TENURE_DAYS:
+            raise serializers.ValidationError(
+                {"maturity_date": "A deposit cannot run for more than 50 years. Check the year."}
             )
         rate = attrs.get("interest_rate")
         if rate is not None and not (ZERO <= rate <= Decimal("100")):
@@ -90,7 +99,7 @@ class FixedDepositDetailSerializer(serializers.ModelSerializer):
 class GoldDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = GoldDetail
-        fields = ["form", "unit", "symbol", "isin", "purity"]
+        fields = ["metal", "form", "unit", "symbol", "isin", "purity"]
 
 
 DETAIL_SERIALIZERS = {
@@ -216,7 +225,7 @@ class SellSerializer(TradeSerializer):
             attrs.setdefault("quantity", lot["remaining"])
             if attrs["quantity"] > lot["remaining"]:
                 raise serializers.ValidationError(
-                    {"quantity": f"That purchase only has {lot['remaining'].normalize()} units left."}
+                    {"quantity": f"That purchase only has {metrics.units_text(lot['remaining'])} units left."}
                 )
             if attrs["txn_date"] < lot["txn"].txn_date:
                 raise serializers.ValidationError(
@@ -227,7 +236,7 @@ class SellSerializer(TradeSerializer):
         attrs.setdefault("quantity", held)
         if attrs["quantity"] > held:
             raise serializers.ValidationError(
-                {"quantity": f"You only hold {held.normalize()} units."}
+                {"quantity": f"You only hold {metrics.units_text(held)} units."}
             )
 
         # Without a named lot the units come off the oldest purchases, so the
@@ -558,6 +567,31 @@ class CloseSerializer(serializers.Serializer):
             raise serializers.ValidationError("Close date cannot be in the future.")
         if value < self.context["investment"].opened_on:
             raise serializers.ValidationError("Close date cannot precede the investment date.")
+        return value
+
+
+class MarketPriceSerializer(serializers.Serializer):
+    """One rate for one price group - every holding in it, in one go.
+
+    A rate is a property of the market, so this is the shape the user actually
+    has: "gold is Rs 14,940 a gram today", not fifteen separate numbers that
+    have to agree.
+    """
+
+    group = serializers.CharField(
+        max_length=64, help_text="Price group key, e.g. METAL:GOLD or TICKER:GOLDBEES.NS."
+    )
+    price_per_unit = serializers.DecimalField(max_digits=18, decimal_places=6, min_value=ZERO)
+    as_of = serializers.DateField(required=False)
+
+    def validate_price_per_unit(self, value):
+        if value <= 0:
+            raise serializers.ValidationError("Enter a rate greater than zero.")
+        return value
+
+    def validate_as_of(self, value):
+        if value > date.today():
+            raise serializers.ValidationError("A rate cannot be dated in the future.")
         return value
 
 

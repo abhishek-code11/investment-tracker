@@ -11,6 +11,8 @@ from rest_framework.views import APIView
 
 from django.db.models import Count, Q
 
+from config.params import int_param
+
 from .models import Family, User
 from .permissions import IsAdminRole, IsSuperAdmin
 from .scoping import visible_families, visible_users
@@ -88,8 +90,7 @@ class UserViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         params = self.request.query_params
-        family_id = params.get("family")
-        queryset = visible_users(self.request.user, family_id if family_id else None)
+        queryset = visible_users(self.request.user, int_param(params, "family"))
 
         # Applied after the scoping helper, so searching can only ever narrow
         # what the caller was already allowed to see - never reach past it.
@@ -115,6 +116,14 @@ class UserViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="reset-password")
     def reset_password(self, request, pk=None):
         user = self.get_object()
+        # A super admin who happens to live inside a family is still inside a
+        # family admin's queryset, and setting their password would be a way to
+        # sign in as them. Editing their role is already refused in
+        # `check_assignment`; this is the same rule for the credential itself.
+        if user.is_super_admin and not request.user.is_super_admin:
+            raise ValidationError(
+                {"detail": "Only a super admin can reset a super administrator's password."}
+            )
         serializer = PasswordResetSerializer(data=request.data, context={"target_user": user})
         serializer.is_valid(raise_exception=True)
         user.set_password(serializer.validated_data["new_password"])
@@ -136,7 +145,13 @@ class FamilyViewSet(viewsets.ModelViewSet):
     throttle_scope = "write"
 
     def get_queryset(self):
-        return visible_families(self.request.user).annotate(member_count=Count("members"))
+        # Ordered explicitly: the Count() annotation groups, which is enough to
+        # make DRF treat the default Meta ordering as absent and warn on paging.
+        return (
+            visible_families(self.request.user)
+            .annotate(member_count=Count("members"))
+            .order_by("name")
+        )
 
     def get_permissions(self):
         if self.action in {"list", "retrieve"}:

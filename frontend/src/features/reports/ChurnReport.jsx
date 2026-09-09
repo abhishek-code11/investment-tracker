@@ -138,7 +138,7 @@ export function ChurnReport({ owner, family }) {
                       <strong className="num">{currency(row.tax_if_long_term)}</strong>
                       {' · '}
                       <span className="tone-positive num">
-                        saving {currency(toNumber(row.tax_if_sold_now) - toNumber(row.tax_if_long_term))}
+                        saving {currency(row.tax_saved_by_waiting)}
                       </span>
                     </>
                   ) : null

@@ -1,13 +1,22 @@
 """Market price providers. All free, none needing an account or a key.
 
-    stocks / ETFs / SGBs   Yahoo Finance chart endpoint, by ticker
-    mutual funds           AMFI daily NAV, by scheme code
-    physical / digital gold   derived from international spot x USD-INR
+    stocks / ETFs / SGBs        Yahoo Finance chart endpoint, by ticker
+    mutual funds                AMFI daily NAV, by scheme code
+    physical / digital metal    derived from international spot x USD-INR
+
+A price belongs to a *market*, not to a holding. Two holdings of the same share,
+or two bars of the same metal, are worth the same thing per unit, so everything
+here works in terms of a **price group** (`plan_key`): one lookup per group, and
+one rate applied across every holding in it. That is what `mark_group` gives the
+manual path too - marking one holding and leaving its twin at last month's rate
+is not a portfolio, it is two portfolios.
 
 The first two are real quotes and are stored with `source=API`. The third is
 *derived*, not quoted, so it is stored with `source=REFERENCE` and the UI says
-so: an international spot price excludes Indian import duty, GST and making
-charges, and would otherwise understate what physical gold is worth locally.
+so. It is built for India: international spot is landed here through customs
+duty and GST (settings, because the Finance Act moves them) and then scaled by
+the holding's stated purity, because 22K jewellery is not worth the 24K price.
+It still carries no making charge, so a jeweller's buy-back is lower again.
 
 Everything lands in the ordinary `Valuation` table, which is why one refresh
 updates every total, chart and return percentage with no further work.
@@ -18,6 +27,7 @@ database work crosses a thread boundary.
 
 import json
 import logging
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,7 +35,18 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-from .models import Category, GoldForm, GoldUnit, StockExchange, Valuation, ValuationSource
+from django.conf import settings
+
+from .models import (
+    Category,
+    GoldForm,
+    GoldUnit,
+    Metal,
+    StockExchange,
+    Status,
+    Valuation,
+    ValuationSource,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,10 +74,24 @@ EXCHANGE_SUFFIX = {
 NAV_URL = "https://api.mfapi.in/mf/{scheme_code}/latest"
 NAV_HISTORY_URL = "https://api.mfapi.in/mf/{scheme_code}"
 
-#: International spot gold is quoted in USD per troy ounce.
-GOLD_SPOT_TICKER = "GC=F"
+#: International spot is quoted in USD per troy ounce, one ticker per metal.
+#: Adding a commodity is a line here plus a line in `models.Metal`.
+SPOT_TICKERS = {
+    Metal.GOLD: "GC=F",
+    Metal.SILVER: "SI=F",
+}
 USD_INR_TICKER = "USDINR=X"
 GRAMS_PER_TROY_OUNCE = Decimal("31.1034768")
+HUNDRED = Decimal("100")
+ONE = Decimal("1")
+
+#: 24 carat / 999 fineness is the pure metal the spot price quotes. Most Indian
+#: gold jewellery is 22K and most silverware is 925, worth proportionally less.
+PURE_CARATS = Decimal("24")
+
+#: The default purity assumed per metal when none is recorded, as text that
+#: `fineness()` understands. Both are the bullion grade, i.e. effectively pure.
+DEFAULT_PURITY = {Metal.GOLD: "24K", Metal.SILVER: "999"}
 
 #: Categories this provider can price. A fifth asset class means one more
 #: `_plan_*` branch and one more fetch function - nothing else changes.
@@ -67,6 +102,34 @@ SUPPORTED_CATEGORIES = frozenset(
 
 class PriceUnavailable(Exception):
     """No usable quote. The message is safe to show a user."""
+
+
+def _pct_setting(name):
+    """A percentage from settings, as a Decimal. Unreadable reads as zero."""
+    try:
+        return Decimal(str(getattr(settings, name, "") or "0"))
+    except InvalidOperation:
+        logger.warning("%s is not a number; treating it as 0 percent.", name)
+        return Decimal("0")
+
+
+def fineness(purity):
+    """The fraction of pure gold in a stated purity; 1 when it is not stated.
+
+    Reads what people actually write on a bill - "22K", "22 kt", "916", "995",
+    "99.5%" - and treats anything it cannot read as pure, so a purity note
+    nobody can parse never quietly marks a holding down.
+    """
+    text = (purity or "").strip().upper()
+    match = re.match(r"(\d+(?:\.\d+)?)", text)
+    if not match:
+        return ONE
+
+    number = Decimal(match.group(1))
+    if "K" in text or number <= PURE_CARATS:  # carats: "22K", "22"
+        return min(number / PURE_CARATS, ONE)
+    # Fineness, per mille ("916", "999") or per cent ("99.5%").
+    return min(number / (Decimal("1000") if number > HUNDRED else HUNDRED), ONE)
 
 
 def _ticker(symbol, exchange):
@@ -123,15 +186,158 @@ def price_plan(investment):
                 "via": None,
                 "reason": "Pick the fund from the list so we know which price to fetch.",
             }
-        # Physical and digital gold have no quote; only a per-gram reference.
+        # Physical and digital metal has no quote; only a per-gram reference.
         if detail.unit == GoldUnit.GRAM:
-            return {"via": "GOLD_REFERENCE", "source": ValuationSource.REFERENCE}
+            metal = detail.metal or Metal.GOLD
+            return {
+                "via": "SPOT_REFERENCE",
+                "metal": metal,
+                "source": ValuationSource.REFERENCE,
+                # The reference is the pure metal; this holding may not be.
+                "fineness": fineness(detail.purity or DEFAULT_PURITY.get(metal)),
+            }
         return {
             "via": None,
-            "reason": "A reference gold price is only available per gram.",
+            "reason": "A reference metal price is only available per gram.",
         }
 
     return None
+
+
+# --- Price groups ---------------------------------------------------------
+
+
+def plan_key(investment):
+    """Which market this holding is priced off, or None if it has none.
+
+    Holdings sharing a key share a price: the same ticker, the same scheme, or
+    the same metal. It is the unit of both fetching (one call per group) and
+    marking (one rate per group).
+    """
+    plan = price_plan(investment)
+    return _plan_key(plan) if plan and plan.get("via") else None
+
+
+def group_name(key):
+    """The market's plain name, for a heading."""
+    kind, _, value = key.partition(":")
+    if kind == "METAL":
+        return Metal(value).label
+    if kind == "NAV":
+        return f"Scheme {value}"
+    return value
+
+
+def group_label(key):
+    """The name plus what the rate is *of*, for a one-line confirmation."""
+    kind, _, value = key.partition(":")
+    if kind == "METAL":
+        return f"{Metal(value).label} (per gram, pure)"
+    return group_name(key)
+
+
+def peers(investment, scope):
+    """Everything in `scope` priced off the same market as `investment`.
+
+    `scope` must already be the caller's visible investments - the rate is a
+    market fact, but whose books it may be written into is still an
+    authorisation question, and it is answered the same way as every other.
+    """
+    key = plan_key(investment)
+    if key is None:
+        return [investment]
+    found = [item for item in scope if plan_key(item) == key]
+    if not any(item.pk == investment.pk for item in found):
+        found.append(investment)
+    return found
+
+
+def to_reference(investment, price_per_unit):
+    """The market rate a single holding's own price implies.
+
+    Marking a 22K chain at Rs 13,691/g means the pure-gold rate is Rs 14,936/g,
+    which is the figure a 24K coin should then be marked at. Backing it out here
+    is what lets a rate be entered on whichever holding is in front of you.
+    """
+    plan = price_plan(investment) or {}
+    return Decimal(price_per_unit) / plan.get("fineness", ONE)
+
+
+def mark_group(investments, reference, as_of, user, source=ValuationSource.MANUAL):
+    """Write one market rate across every holding given, scaled by its purity.
+
+    `reference` is the rate for the pure metal (or simply the quoted price, for
+    a listed instrument, whose fineness is 1).
+    """
+    marked = []
+    for investment in investments:
+        plan = price_plan(investment) or {}
+        price = (Decimal(reference) * plan.get("fineness", ONE)).quantize(Decimal("0.000001"))
+        Valuation.objects.update_or_create(
+            investment=investment,
+            as_of=as_of,
+            defaults={"price_per_unit": price, "source": source, "created_by": user},
+        )
+        marked.append(
+            {
+                "id": investment.id,
+                "name": investment.name,
+                "price": price,
+                "purity": plan.get("fineness", ONE),
+            }
+        )
+    return marked
+
+
+def groups_in_scope(investments):
+    """Every price group the caller holds something in, with its current rate.
+
+    This is what a "set the gold rate" screen lists: one row per market rather
+    than one per holding, because one rate is what the user actually has.
+    """
+    rows = {}
+    for investment in investments:
+        key = plan_key(investment)
+        if key is None:
+            continue
+        row = rows.setdefault(
+            key,
+            {
+                "key": key,
+                "name": group_name(key),
+                "label": group_label(key),
+                "kind": key.partition(":")[0],
+                # Which metal, so the UI can default to how it is quoted here:
+                # gold by 10 grams, silver by the kilogram.
+                "metal": key.partition(":")[2] if key.startswith("METAL:") else None,
+                "holdings": 0,
+                "names": [],
+                "reference": None,
+                "as_of": None,
+                "source": None,
+            },
+        )
+        row["holdings"] += 1
+        row["names"].append(investment.name)
+
+        # The freshest mark in the group, expressed as the shared rate.
+        latest = next(iter(investment.valuations.all()), None)
+        if latest and (row["as_of"] is None or latest.as_of > row["as_of"]):
+            row["as_of"] = latest.as_of
+            row["reference"] = to_reference(investment, latest.price_per_unit).quantize(
+                Decimal("0.0001")
+            )
+            row["source"] = latest.source
+    return sorted(rows.values(), key=lambda row: (row["kind"] != "METAL", row["label"]))
+
+
+def priceable(investments):
+    """The open holdings a rate can be written onto."""
+    return [
+        item
+        for item in investments
+        if item.status == Status.ACTIVE and item.category != Category.FIXED_DEPOSIT
+    ]
 
 
 def fetch_quote(ticker):
@@ -258,28 +464,51 @@ def fetch_nav_history(scheme_code):
     return history
 
 
-def fetch_gold_reference_per_gram():
-    """Indicative INR per gram, from international spot and the USD-INR rate.
+def fetch_spot_reference_per_gram(metal=Metal.GOLD):
+    """Indicative INR per gram of pure metal, landed in India.
 
-    This is deliberately *not* an Indian retail price: it carries no import
-    duty, GST or making charge, so it tracks the direction of the gold price
-    rather than what a jeweller would pay you. Stored as REFERENCE for exactly
-    that reason.
+    International spot is the world price of the metal, and on its own it is
+    *not* what it costs here - it reads roughly 9% low. Metal imported into
+    India attracts customs duty and selling it attracts GST, so the landed
+    price is spot plus both. Those rates live in settings because the Finance
+    Act moves them; see COMMODITY_IMPORT_DUTY_PCT in config/settings.py.
+
+    Still indicative, and still stored as REFERENCE: it carries no making
+    charge, and a jeweller buying back from you will pay less than this.
     """
-    spot = fetch_quote(GOLD_SPOT_TICKER)
+    ticker = SPOT_TICKERS.get(metal)
+    if ticker is None:
+        raise PriceUnavailable(f"No spot price source is configured for {metal}.")
+
+    spot = fetch_quote(ticker)
     if spot["currency"] and spot["currency"] != "USD":
-        raise PriceUnavailable("The gold spot quote was not in USD; refusing to convert it.")
+        raise PriceUnavailable("The spot quote was not in USD; refusing to convert it.")
 
     rate = fetch_quote(USD_INR_TICKER)
     if rate["price"] <= 0:
         raise PriceUnavailable("Could not read a USD-INR rate.")
 
-    per_gram = spot["price"] * rate["price"] / GRAMS_PER_TROY_OUNCE
+    duty = _pct_setting("COMMODITY_IMPORT_DUTY_PCT")
+    gst = _pct_setting("COMMODITY_GST_PCT")
+    premium = _pct_setting("COMMODITY_LOCAL_PREMIUM_PCT")
+
+    spot_per_gram = spot["price"] * rate["price"] / GRAMS_PER_TROY_OUNCE
+    landed = (
+        spot_per_gram
+        * (ONE + duty / HUNDRED)
+        * (ONE + gst / HUNDRED)
+        * (ONE + premium / HUNDRED)
+    )
     return {
-        "price": per_gram.quantize(Decimal("0.0001")),
+        "price": landed.quantize(Decimal("0.0001")),
         "currency": "INR",
+        "metal": metal,
         "usd_per_ounce": spot["price"],
         "usd_inr": rate["price"],
+        "spot_per_gram": spot_per_gram.quantize(Decimal("0.0001")),
+        "import_duty_pct": duty,
+        "gst_pct": gst,
+        "local_premium_pct": premium,
     }
 
 
@@ -337,6 +566,13 @@ def refresh_prices(investments, user, as_of=None):
             )
             continue
 
+        # One lookup serves every holding on it, but purity is per holding: a
+        # 22K chain is worth 22/24 of the pure-metal reference per gram.
+        price = result["price"]
+        purity = plan.get("fineness", ONE)
+        if purity != ONE:
+            price = (price * purity).quantize(Decimal("0.0001"))
+
         previous = investment.valuations.all()[:1]
         previous_price = previous[0].price_per_unit if previous else None
 
@@ -345,7 +581,7 @@ def refresh_prices(investments, user, as_of=None):
             investment=investment,
             as_of=as_of,
             defaults={
-                "price_per_unit": result["price"],
+                "price_per_unit": price,
                 "source": plan["source"],
                 "created_by": user,
             },
@@ -354,8 +590,12 @@ def refresh_prices(investments, user, as_of=None):
             {
                 "id": investment.id,
                 "name": investment.name,
-                "ticker": plan.get("ticker") or plan.get("scheme_code") or "gold (per gram)",
-                "price": result["price"],
+                "ticker": (
+                    plan.get("ticker")
+                    or plan.get("scheme_code")
+                    or f"{Metal(plan['metal']).label.lower()} (per gram)"
+                ),
+                "price": price,
                 "previous_price": previous_price,
                 "source": plan["source"],
                 "provider": PROVIDER_NAMES[plan["via"]],
@@ -379,17 +619,21 @@ def refresh_prices(investments, user, as_of=None):
 PROVIDER_NAMES = {
     "TICKER": "Yahoo Finance",
     "NAV": "AMFI NAV",
-    "GOLD_REFERENCE": "gold reference price",
+    "SPOT_REFERENCE": "spot reference price",
 }
 
 
 def _plan_key(plan):
-    """One cache key per distinct lookup, so two funds on the same scheme fetch once."""
+    """The price group: one lookup, and one rate, per distinct market.
+
+    A string rather than a tuple because it also crosses the wire - the "set
+    one rate for all my gold" endpoint addresses a group by this key.
+    """
     if plan["via"] == "TICKER":
-        return ("TICKER", plan["ticker"])
+        return f"TICKER:{plan['ticker']}"
     if plan["via"] == "NAV":
-        return ("NAV", plan["scheme_code"])
-    return ("GOLD_REFERENCE",)
+        return f"NAV:{plan['scheme_code']}"
+    return f"METAL:{plan.get('metal', Metal.GOLD)}"
 
 
 def _gather(planned):
@@ -404,7 +648,7 @@ def _gather(planned):
         elif plan["via"] == "NAV":
             jobs[key] = lambda p=plan: fetch_nav(p["scheme_code"])
         else:
-            jobs[key] = fetch_gold_reference_per_gram
+            jobs[key] = lambda p=plan: fetch_spot_reference_per_gram(p["metal"])
 
     if not jobs:
         return {}

@@ -116,6 +116,14 @@ export const MonitorIcon = (props) => (
   </svg>
 );
 
+/** A price tag: the rate you were quoted, rather than the chart of it. */
+export const TagIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M12.5 3H20v7.5l-9 9L3 12l9.5-9Z" />
+    <circle cx="16.4" cy="7.6" r="1.4" />
+  </svg>
+);
+
 export const RefreshIcon = ({ spinning, style, ...props }) => (
   <svg
     {...base}

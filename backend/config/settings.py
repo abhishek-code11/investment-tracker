@@ -193,6 +193,19 @@ if not DEBUG:
     SECURE_HSTS_PRELOAD = True
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
+# --- Commodity reference price (gold, silver: per gram) -------------------
+# International spot is the world price of the metal; it is not what it costs
+# in India. Importing it attracts customs duty and selling it attracts GST, so
+# the local price sits roughly 9% above spot before any jeweller's making
+# charge. These are the 2024-25 statutory rates, which happen to be the same
+# for gold and silver - they move with each Finance Act, which is why they are
+# knobs and not constants. Set them in .env.
+COMMODITY_IMPORT_DUTY_PCT = env("COMMODITY_IMPORT_DUTY_PCT", "6")  # 5% BCD + 1% AIDC
+COMMODITY_GST_PCT = env("COMMODITY_GST_PCT", "3")
+# Headroom for the premium the domestic market actually trades at over landed
+# cost. Left at zero: turn it up if the figures read low against IBJA.
+COMMODITY_LOCAL_PREMIUM_PCT = env("COMMODITY_LOCAL_PREMIUM_PCT", "0")
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,

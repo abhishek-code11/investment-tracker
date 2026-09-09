@@ -164,37 +164,60 @@ export const CATEGORY_SCHEMA = {
     ],
   },
 
+  // Stored under the GOLD category value, which now covers any metal - see the
+  // note on `Category.GOLD` in the backend model.
   GOLD: {
-    label: 'Gold',
-    blurb: 'Physical, digital, ETF or SGB',
+    label: 'Commodities',
+    blurb: 'Gold or silver — physical, digital, ETF or bond',
     nameLabel: 'Description',
-    namePlaceholder: 'e.g. Digital gold — SafeGold',
-    quantity: { label: 'Quantity', decimals: 4, placeholder: '40' },
-    price: { label: 'Purchase price per unit', decimals: 2 },
-    currentPrice: { label: 'Current price per unit', hint: 'Optional — you can add this later.' },
+    namePlaceholder: 'e.g. 22K chain — Ahmedabad',
+    // Weight in grams, at a rate quoted per 10 grams: see goldRate.js. The
+    // labels here are the fallback for a holding measured in units.
+    quantity: { label: 'Quantity', decimals: 4, placeholder: '10' },
+    price: { label: 'Purchase rate', decimals: 2 },
+    currentPrice: { label: 'Current rate', hint: 'Optional — you can add this later.' },
     charges: { label: 'Making charges / GST', hint: 'Included in your cost.' },
     detail: [
+      {
+        name: 'metal',
+        label: 'Metal',
+        type: 'select',
+        default: 'GOLD',
+        options: [
+          { value: 'GOLD', label: 'Gold' },
+          { value: 'SILVER', label: 'Silver' },
+        ],
+        // Decides which spot market the rate comes from, and which purities
+        // are on offer below.
+        hint: 'Holdings of the same metal share one rate per gram.',
+      },
       {
         name: 'form',
         label: 'Form',
         type: 'select',
         default: 'PHYSICAL',
-        options: [
-          { value: 'PHYSICAL', label: 'Physical gold' },
-          { value: 'DIGITAL', label: 'Digital gold' },
-          { value: 'ETF', label: 'Gold ETF' },
-          { value: 'SGB', label: 'Sovereign gold bond' },
-        ],
+        // A sovereign bond is a gold instrument; there is no silver equivalent.
+        optionsFor: (detail) =>
+          [
+            { value: 'PHYSICAL', label: 'Physical' },
+            { value: 'DIGITAL', label: 'Digital' },
+            { value: 'ETF', label: 'ETF' },
+            ...(detail?.metal === 'SILVER'
+              ? []
+              : [{ value: 'SGB', label: 'Sovereign gold bond' }]),
+          ],
       },
       {
         name: 'unit',
-        label: 'Unit',
+        label: 'Measured in',
         type: 'select',
         default: 'GRAM',
         options: [
           { value: 'GRAM', label: 'Grams' },
           { value: 'UNIT', label: 'Units' },
         ],
+        // An ETF or bond is held in units; everything else is weighed.
+        hint: 'Physical and digital gold are held by weight.',
       },
       // An ETF or sovereign bond is a listed instrument, so it can be priced
       // exactly. Physical and digital gold cannot, and use a reference price.
@@ -204,7 +227,7 @@ export const CATEGORY_SCHEMA = {
         type: 'security',
         securityKind: 'ETF,EQUITY',
         uppercase: true,
-        placeholder: 'Search, e.g. Gold BeES',
+        placeholder: 'Search, e.g. Gold BeES or Silver BeES',
         showWhen: { form: ['ETF', 'SGB'] },
         hint: 'Picking it here means the refresh gets the exact market price.',
       },
@@ -215,7 +238,32 @@ export const CATEGORY_SCHEMA = {
         placeholder: 'From the listing',
         showWhen: { form: ['ETF', 'SGB'] },
       },
-      { name: 'purity', label: 'Purity', placeholder: 'e.g. 24K' },
+      {
+        name: 'purity',
+        label: 'Purity',
+        type: 'select',
+        default: '',
+        showWhen: { form: ['PHYSICAL', 'DIGITAL'] },
+        // Carats for gold, fineness for silver - the two are quoted differently
+        // on the bill, and the rate is scaled by whichever is recorded.
+        optionsFor: (detail) =>
+          detail?.metal === 'SILVER'
+            ? [
+                { value: '', label: 'Not sure — assume pure' },
+                { value: '999', label: '999 — fine silver' },
+                { value: '925', label: '925 — sterling' },
+                { value: '900', label: '900 — coin silver' },
+              ]
+            : [
+                { value: '', label: 'Not sure — assume pure' },
+                { value: '24K', label: '24K / 999 — pure' },
+                { value: '22K', label: '22K / 916 — most jewellery' },
+                { value: '18K', label: '18K / 750' },
+              ],
+        // The rate is for the pure metal, so this is what stops 22K jewellery
+        // being valued at the 24K price.
+        hint: 'Used to value the holding: 22K gold is worth 22/24 of the pure rate.',
+      },
     ],
   },
 };
@@ -228,3 +276,10 @@ export function defaultDetail(category) {
     return acc;
   }, {});
 }
+
+/**
+ * The choices for a select, which for some fields depend on the others: silver
+ * has no sovereign bond, and is graded in fineness rather than carats.
+ */
+export const optionsOf = (field, detail) =>
+  field.optionsFor ? field.optionsFor(detail) : field.options;

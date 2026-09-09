@@ -64,8 +64,9 @@ non-destructive edits work without a schema change.
     `Security`. Adding a fifth asset class = one detail model + one serializer entry.
   - `metrics.py` — the calculation engine. **No I/O, unit-tested in isolation.** Every number the
     UI shows originates here. `build_lots` / `realise` / `rebook_sales` / `ledger_problem` /
-    `summarise`. Note: the module docstring still claims weighted-average cost; the code is
-    actually **per-lot FIFO** (`build_lots`, `Transaction.source_lot`) — trust the code.
+    `summarise`. Cost basis is **per-lot FIFO** (`build_lots`, `Transaction.source_lot`), and a
+    sale only ever consumes lots that already existed on its own date — that date check is what
+    makes `ledger_problem()` able to refuse a correction that would orphan a booked sale.
   - `reports.py` — aggregation, plus `visible_investments()` (see Authorisation) and `loaded()`,
     the prefetch that keeps the list endpoint at a fixed query count (there is an N+1 guard test).
   - `prices.py` — live prices via stdlib HTTP only (no `yfinance`/pandas): Yahoo chart endpoint

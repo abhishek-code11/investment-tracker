@@ -69,7 +69,7 @@ class Command(BaseCommand):
         self._stock(alice, "DEMO Reliance", "RELIANCE", ago(200), "15", "2850", "2610")
         self._mutual_fund(alice, "DEMO Parag Parikh Flexi Cap", ago(730), "412.55", "58.12", "79.40")
         self._fd(alice, "DEMO HDFC 5 year FD", "HDFC Bank", ago(400), 5, "7.10", "300000")
-        self._gold(alice, "DEMO Sovereign gold", ago(900), "40", "5100", "7250")
+        self._gold(alice, "DEMO Digital gold", ago(900), "40", "5100", "7250")
 
         self._stock(bob, "DEMO TCS", "TCS", ago(120), "8", "3900", "4120")
         self._mutual_fund(bob, "DEMO Nifty 50 Index", ago(365), "180.20", "220.10", "251.80")

@@ -1,11 +1,8 @@
 """Financial calculations. The single source of truth for every number the UI shows.
 
-Cost basis method: **weighted average cost**.
-    ponytail: average cost, not FIFO lots. Indian capital-gains tax is FIFO, so
-    a tax report would need per-lot tracking (a `Lot` table fed by BUYs and
-    consumed by SELLs). Average cost is exact for full exits and a documented
-    approximation for partial ones - fine for a portfolio tracker, not for
-    filing returns. Upgrade path is isolated to `realise()` below.
+Cost basis method: **per-lot FIFO**. Every BUY is a lot (`build_lots`); a SELL
+either names the lot it comes out of (`Transaction.source_lot`) or consumes the
+oldest lots first, and only lots that existed on the sale date can be consumed.
 
 Every returned figure carries enough context for the UI to tell the user where
 it came from: `valuation_source` says whether a current value is a real price
@@ -13,9 +10,16 @@ mark, a formula, or just the purchase cost standing in for one.
 """
 
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Context, Decimal, ROUND_HALF_UP
 
 from .models import Category, PayoutFrequency, Status
+
+#: Rounding to paise must never be the thing that fails. The default context
+#: carries 28 significant digits, and `quantize` raises once a value needs more
+#: - so one nonsense row (a deposit maturing in the year 2400, say) took out
+#: every list it appeared on with a 500 instead of just looking absurd.
+#: 60 digits is past any figure a real portfolio can reach.
+MONEY_CONTEXT = Context(prec=60, rounding=ROUND_HALF_UP)
 
 ZERO = Decimal("0")
 CENT = Decimal("0.01")
@@ -26,7 +30,7 @@ DAYS_PER_YEAR = Decimal("365")
 
 def money(value):
     """Round to paise. Every amount leaving this module goes through here."""
-    return Decimal(value or 0).quantize(CENT, rounding=ROUND_HALF_UP)
+    return Decimal(value or 0).quantize(CENT, rounding=ROUND_HALF_UP, context=MONEY_CONTEXT)
 
 
 def qty(value):
@@ -34,10 +38,26 @@ def qty(value):
     return Decimal(value or 0).quantize(MICRO, rounding=ROUND_HALF_UP)
 
 
+def units_text(value):
+    """A quantity for a sentence: "10", not "1E+1".
+
+    `Decimal("10.000000").normalize()` is `1E+1`, which is the right number and
+    the wrong thing to show somebody who typed 10. The `f` format undoes the
+    exponent that normalising introduced.
+    """
+    return f"{Decimal(value).normalize():f}"
+
+
+def _rate(value):
+    """A percentage to two places. Adding zero collapses Decimal's negative
+    zero, so a nil return reads as 0.00 rather than -0.00."""
+    return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP) + ZERO
+
+
 def _pct(numerator, denominator):
     if not denominator:
         return None
-    return (Decimal(numerator) / Decimal(denominator) * HUNDRED).quantize(CENT, rounding=ROUND_HALF_UP)
+    return _rate(Decimal(numerator) / Decimal(denominator) * HUNDRED)
 
 
 # --- Holding period -------------------------------------------------------
@@ -65,6 +85,144 @@ def holding_period(start, end=None):
     return {"days": days, "years": round(days / 365, 2), "label": " ".join(parts)}
 
 
+# --- Rate of return -------------------------------------------------------
+
+#: Annualising a period shorter than this says more about the calendar than the
+#: investment: a 3% move over a fortnight reads as +100% a year.
+MIN_ANNUALISE_DAYS = 90
+
+#: Bisection bounds for the internal rate of return. -99.9999% is "essentially
+#: everything went"; 100000% is past any real return. Both ends exist so that a
+#: bracket is found whenever one exists at all.
+IRR_LOW = Decimal("-0.999999")
+IRR_HIGH = Decimal("1000")
+IRR_TOLERANCE = Decimal("0.00000001")
+IRR_ITERATIONS = 200
+
+
+def annualised_pct(cost, value, days):
+    """Compound annual growth: the one rate that turns `cost` into `value`.
+
+    Assumes the whole of `cost` went in on day one. Exactly true for a single
+    purchase, and a fiction for anything bought more than once - which is what
+    `xirr` is for.
+    """
+    if days < MIN_ANNUALISE_DAYS or Decimal(cost) <= 0 or Decimal(value) <= 0:
+        return None
+    growth = Decimal(value) / Decimal(cost)
+    years = Decimal(days) / DAYS_PER_YEAR
+    try:
+        return _rate((growth ** (1 / years) - 1) * HUNDRED)
+    except (ArithmeticError, ValueError):
+        return None
+
+
+def _npv(rate, flows, start):
+    """What the dated flows are worth today, discounted at an annual rate."""
+    total = ZERO
+    for when, amount in flows:
+        years = Decimal((when - start).days) / DAYS_PER_YEAR
+        total += amount / (1 + rate) ** years
+    return total
+
+
+def xirr(flows):
+    """The annual rate that balances a set of dated cash flows, or None.
+
+    This is the measure that copes with money going in more than once. Twelve
+    SIP instalments are twelve different holding periods; any single-period
+    formula has to pretend they are one, and overstates the return by treating
+    last month's money as if it had been invested from the start.
+
+    Solved by bisection rather than Newton-Raphson: a few dozen more iterations
+    for a method that cannot diverge or land on the wrong root of a series that
+    changes sign more than once.
+
+    None when there is no rate to find - fewer than two flows, all the money
+    going the same way, or too short a period to annualise honestly.
+    """
+    dated = sorted((when, Decimal(amount)) for when, amount in flows if amount)
+    if len(dated) < 2:
+        return None
+    start = dated[0][0]
+    if (dated[-1][0] - start).days < MIN_ANNUALISE_DAYS:
+        return None
+    # Money must have gone both ways, or no rate can balance the series.
+    if not (any(a < 0 for _, a in dated) and any(a > 0 for _, a in dated)):
+        return None
+
+    low, high = IRR_LOW, IRR_HIGH
+    at_low = _npv(low, dated, start)
+    if at_low * _npv(high, dated, start) > 0:
+        return None  # not bracketed: no sign change between the bounds
+
+    middle = (low + high) / 2
+    for _ in range(IRR_ITERATIONS):
+        middle = (low + high) / 2
+        value = _npv(middle, dated, start)
+        if abs(value) < IRR_TOLERANCE or (high - low) < IRR_TOLERANCE:
+            break
+        if value * at_low < 0:
+            high = middle
+        else:
+            low, at_low = middle, value
+    return _rate(middle * HUNDRED)
+
+
+def transaction_flows(transactions, as_of):
+    """Purchases as money out, sales as money in, dated."""
+    flows = []
+    for txn in transactions:
+        if txn.txn_date > as_of:
+            continue
+        flows.append((txn.txn_date, -txn.amount if txn.kind == "BUY" else txn.amount))
+    return flows
+
+
+def returns(total_invested, total_gain, total_value, days, flows):
+    """The same performance by three measures, because they answer different
+    questions and disagreeing is the point.
+
+    - **simple** ignores time entirely: what fraction of the money you put in
+      has come back. This is what people mean by "how much did I make".
+    - **compound** annualises that as if the whole sum went in on day one.
+      Right for one purchase; optimistic to the point of meaningless for a SIP.
+    - **xirr** solves for the rate that actually balances the dated cash flows.
+      The one to trust once money has gone in more than once.
+    """
+    return {
+        "simple": _pct(total_gain, total_invested),
+        "compound": annualised_pct(total_invested, total_value, days),
+        "xirr": xirr(flows),
+    }
+
+
+#: What the UI needs to label and explain the three, without hard-coding copy.
+RETURN_BASES = [
+    {
+        "key": "simple",
+        "label": "Simple",
+        "note": "Total gain as a share of what you put in. Ignores how long it was held.",
+    },
+    {
+        "key": "compound",
+        "label": "Compound (CAGR)",
+        "note": (
+            "Annualised as if the whole amount went in on the first day. Accurate for a "
+            "single purchase; overstates anything bought in instalments."
+        ),
+    },
+    {
+        "key": "xirr",
+        "label": "XIRR",
+        "note": (
+            "Annualised over the actual dates money moved. The right measure for SIPs, "
+            "top-ups and partial sales."
+        ),
+    },
+]
+
+
 # --- Ledger walk ----------------------------------------------------------
 
 
@@ -74,6 +232,11 @@ def build_lots(transactions):
     Lots are what make a specific purchase sellable and correctable on its own:
     a sale can name the lot it came out of, and anything unnamed comes off the
     oldest purchases first.
+
+    `sales` records which lots each sale *actually* drew on. That is not a
+    detail: a FIFO sale does not necessarily consume the first purchase, because
+    an earlier sale may already have eaten it, and the holding period of a gain
+    follows the units that left rather than the position's opening date.
     """
     ordered = sorted(transactions, key=lambda t: (t.txn_date, t.id or 0))
 
@@ -93,27 +256,78 @@ def build_lots(transactions):
             by_id[txn.id] = lot
 
     oversold = ZERO
+    sales = []
     for txn in ordered:
         if txn.kind != "SELL":
             continue
         outstanding = txn.quantity
+        consumed = []
+
+        # Units cannot come out of a purchase that had not happened yet. Without
+        # this a sale would quietly draw on a *later* buy, which is how a
+        # correction that moved a purchase past the sale depending on it passed
+        # `ledger_problem` and then broke the position it had just orphaned.
+        def in_time(lot):
+            return lot["txn"].txn_date <= txn.txn_date
+
+        def take(lot):
+            nonlocal outstanding
+            taken = min(outstanding, lot["remaining"])
+            if taken <= 0:
+                return
+            lot["remaining"] -= taken
+            outstanding -= taken
+            consumed.append((lot, taken))
 
         named = by_id.get(getattr(txn, "source_lot_id", None))
-        if named is not None:
-            taken = min(outstanding, named["remaining"])
-            named["remaining"] -= taken
-            outstanding -= taken
+        if named is not None and in_time(named):
+            take(named)
 
         for lot in lots:  # oldest first
             if outstanding <= 0:
                 break
-            taken = min(outstanding, lot["remaining"])
-            lot["remaining"] -= taken
-            outstanding -= taken
+            if in_time(lot):
+                take(lot)
 
         oversold += outstanding
+        sales.append({"sale": txn, "consumed": consumed, "unmatched": outstanding})
 
-    return {"lots": lots, "oversold": oversold}
+    return {"lots": lots, "oversold": oversold, "sales": sales}
+
+
+def gain_pieces(sale, consumed):
+    """A sale's booked gain, split across the purchases it actually drew on.
+
+    One sale can straddle the long-term line - ten units held two years and
+    five held two months - and tax follows the units, not the sale. Proceeds
+    divide by quantity; the cost is each lot's own.
+
+    The last piece takes the remainder rather than its own rounded share, so
+    the pieces add back to the gain that was booked, to the paisa.
+    """
+    total = sum((quantity for _, quantity in consumed), ZERO)
+    if total <= 0 or sale.realized_gain is None:
+        return []
+
+    pieces = []
+    booked = sale.realized_gain
+    running = ZERO
+    for index, (lot, quantity) in enumerate(consumed):
+        share = money(sale.amount * quantity / total)
+        if index == len(consumed) - 1:
+            gain = booked - running
+        else:
+            gain = money(share - lot["cost_per_unit"] * quantity)
+            running += gain
+        pieces.append(
+            {
+                "lot": lot["txn"],
+                "quantity": quantity,
+                "proceeds": share,
+                "gain": gain,
+            }
+        )
+    return pieces
 
 
 def walk_ledger(transactions):
@@ -177,7 +391,7 @@ def realise(transactions, quantity, price_per_unit, charges=ZERO, lot_id=None):
             raise ValueError("That purchase has no units left to sell.")
         if quantity > lot["remaining"]:
             raise ValueError(
-                f"That purchase only has {lot['remaining'].normalize()} units left."
+                f"That purchase only has {units_text(lot['remaining'])} units left."
             )
         consumed = [(lot, quantity)]
     else:
@@ -211,7 +425,7 @@ def ledger_problem(transactions):
     state = build_lots(transactions)
     if state["oversold"] > 0:
         return (
-            f"That would leave {state['oversold'].normalize()} units sold that were "
+            f"That would leave {units_text(state['oversold'])} units sold that were "
             "never bought. Adjust the sales first."
         )
 
@@ -331,6 +545,14 @@ def summarise(investment, as_of=None):
 
     units = ledger["units_held"]
     invested_held = money(ledger["cost_basis_held"])
+
+    # A position closed without a sale - lapsed, transferred, written off - keeps
+    # its units in the ledger but is no longer held, so it must stop carrying a
+    # current value into every total. Judged by date, not by status, so an
+    # as-of-then snapshot still values it for the years it *was* open.
+    if investment.closed_on is not None and investment.closed_on <= as_of:
+        units = ZERO
+        invested_held = money(0)
     total_invested = money(ledger["total_invested"])
     realized_gain = money(ledger["realized_gain"])
     income_received = ZERO
@@ -376,6 +598,14 @@ def summarise(investment, as_of=None):
     unrealized_gain = money(current_value - invested_held)
     total_gain = money(unrealized_gain + realized_gain + income_received)
     end_date = min(investment.closed_on, as_of) if investment.closed_on else as_of
+    held = holding_period(investment.opened_on, end_date)
+
+    # What closing the position today would put in your pocket, which is the
+    # flow that makes the series solvable for a rate.
+    flows = transaction_flows(transactions, as_of)
+    terminal = money(current_value + income_received)
+    if terminal > 0:
+        flows.append((as_of, terminal))
 
     return {
         "units_held": qty(units),
@@ -390,18 +620,32 @@ def summarise(investment, as_of=None):
         "total_gain": total_gain,
         "total_proceeds": money(ledger["total_proceeds"]),
         "total_charges": money(ledger["total_charges"]),
+        # The headline figure stays the simple one, so every existing caller
+        # keeps its meaning; `returns` carries all three.
         "return_pct": _pct(total_gain, total_invested),
+        "returns": returns(
+            total_invested,
+            total_gain,
+            money(current_value + realized_gain + income_received),
+            held["days"],
+            flows,
+        ),
         "unrealized_return_pct": _pct(unrealized_gain, invested_held),
         "valuation_source": source,
         "valuation_date": valuation.as_of if valuation else None,
         "is_estimated": estimated,
-        "holding_period": holding_period(investment.opened_on, end_date),
+        "holding_period": held,
         "fixed_deposit": fd,
     }
 
 
-def portfolio_totals(summaries):
-    """Aggregate a list of per-investment summaries into portfolio figures."""
+def portfolio_totals(summaries, flows=None, days=None):
+    """Aggregate a list of per-investment summaries into portfolio figures.
+
+    `flows` are every holding's cash flows merged, which is the only way to get
+    a portfolio XIRR: rates cannot be averaged, they have to be re-solved over
+    the combined series.
+    """
     invested = money(sum(s["invested"] for s in summaries))
     total_invested = money(sum(s["total_invested"] for s in summaries))
     current_value = money(sum(s["current_value"] for s in summaries))
@@ -416,6 +660,13 @@ def portfolio_totals(summaries):
         "realized_gain": realized,
         "total_gain": total_gain,
         "return_pct": _pct(total_gain, total_invested),
+        "returns": returns(
+            total_invested,
+            total_gain,
+            money(current_value + realized),
+            days if days is not None else 0,
+            flows or [],
+        ),
         "unrealized_return_pct": _pct(unrealized, invested),
     }
 

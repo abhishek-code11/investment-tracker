@@ -8,21 +8,34 @@ import { DateInput, NumberInput, SelectInput, TextArea, TextInput } from '../../
 import { BackIcon } from '../../components/Icons';
 import { OwnerFilter } from '../users/OwnerFilter';
 import { SecurityPicker } from '../../components/SecurityPicker';
-import { CATEGORY_ORDER, CATEGORY_SCHEMA, defaultDetail } from './categorySchema';
+import { CATEGORY_ORDER, CATEGORY_SCHEMA, defaultDetail, optionsOf } from './categorySchema';
+import {
+  RATE_BASIS_OPTIONS,
+  defaultRateBasis,
+  perUnitRate,
+  quotedByWeight,
+  rateLabel,
+  weightLabel,
+} from './commodityRate';
 import { buildCreatePayload, hasErrors, validateInvestment } from './validation';
-import { today } from '../../utils/format';
+import { currency, today } from '../../utils/format';
 
-const emptyForm = (category) => ({
-  name: '',
-  notes: '',
-  opened_on: today(),
-  quantity: '',
-  price: '',
-  charges: '',
-  currentPrice: '',
-  principal: '',
-  detail: defaultDetail(category),
-});
+const emptyForm = (category) => {
+  const detail = defaultDetail(category);
+  return {
+    name: '',
+    notes: '',
+    opened_on: today(),
+    quantity: '',
+    price: '',
+    charges: '',
+    currentPrice: '',
+    principal: '',
+    // How the rate the user types is quoted. Only metal asks; see commodityRate.js.
+    rateBasis: defaultRateBasis(detail),
+    detail,
+  };
+};
 
 export function InvestmentFormPage({ mode = 'create' }) {
   const navigate = useNavigate();
@@ -52,6 +65,9 @@ export function InvestmentFormPage({ mode = 'create' }) {
           price: prefill.price ?? '',
           charges: prefill.charges ?? '',
           principal: prefill.principal ?? '',
+          // The copied rate comes off the ledger, which stores it per unit
+          // already - converting it again would divide it by ten.
+          rateBasis: '1',
           detail: {
             ...defaultDetail(prefill.category),
             ...prefill.detail,
@@ -145,13 +161,43 @@ export function InvestmentFormPage({ mode = 'create' }) {
   const isScheduledSip =
     activeCategory === 'MUTUAL_FUND' && current?.detail?.mode === 'SIP';
 
+  // Metal in grams is quoted per 10 g, so the rate fields say which they mean
+  // and show what it works out to per gram - the figure the ledger stores.
+  const byWeight = quotedByWeight(activeCategory, current?.detail);
+  const quantityLabel =
+    activeCategory === 'GOLD' ? weightLabel(current?.detail) : schema.quantity.label;
+  const priceLabel = byWeight
+    ? rateLabel(schema.price.label, current.rateBasis)
+    : schema.price.label;
+  const currentPriceLabel = byWeight
+    ? rateLabel(schema.currentPrice.label, current.rateBasis)
+    : schema.currentPrice.label;
+  const perGramHint = (value) => {
+    if (!byWeight || current.rateBasis === '1') return undefined;
+    const per = perUnitRate(value, current.rateBasis);
+    return per ? `Works out to ${currency(per, { paise: true })} per gram.` : undefined;
+  };
+  const cost = byWeight
+    ? Number(current.quantity) * Number(perUnitRate(current.price, current.rateBasis) || 0)
+    : 0;
+
   const setField = (name, value) => {
     setForm({ ...current, [name]: value });
     if (errors[name]) setErrors({ ...errors, [name]: undefined });
   };
 
   const setDetail = (name, value) => {
-    setForm({ ...current, detail: { ...current.detail, [name]: value } });
+    const next = { ...current, detail: { ...current.detail, [name]: value } };
+    // A jeweller quotes per 10 g and a digital gold app quotes per gram, so
+    // switching between them should re-pick the usual basis rather than leave
+    // the previous one silently applied to a differently-quoted rate.
+    // Carats mean nothing for silver and fineness means nothing for gold, so a
+    // purity carried across would be read as the wrong thing by the valuation.
+    if (name === 'metal') next.detail.purity = '';
+    // Gold goes by 10 grams, silver by the kilogram, digital by the gram - so
+    // either of these changes which lot size the rate field means.
+    if (name === 'form' || name === 'metal') next.rateBasis = defaultRateBasis(next.detail);
+    setForm(next);
     const key = `detail.${name}`;
     if (errors[key]) setErrors({ ...errors, [key]: undefined });
   };
@@ -182,7 +228,9 @@ export function InvestmentFormPage({ mode = 'create' }) {
     const found = validateInvestment(current, { category: activeCategory, editing });
     setErrors(found);
     if (hasErrors(found)) {
-      document.querySelector('[aria-invalid="true"]')?.focus();
+      // After paint: setErrors has not been flushed to the DOM yet, so looking
+      // for the invalid control in this tick finds the *previous* render's.
+      requestAnimationFrame(() => document.querySelector('[aria-invalid="true"]')?.focus());
       return;
     }
     try {
@@ -285,7 +333,11 @@ export function InvestmentFormPage({ mode = 'create' }) {
               if (field.readOnly) {
                 return <TextInput {...props} readOnly disabled={!props.value} />;
               }
-              if (field.type === 'select') return <SelectInput {...props} options={field.options} />;
+              if (field.type === 'select') {
+                // Some choices depend on the others - silver has no sovereign
+                // bond, and is graded in fineness rather than carats.
+                return <SelectInput {...props} options={optionsOf(field, current.detail)} />;
+              }
               // Maturity and SIP end dates are legitimately in the future.
               if (field.type === 'date') {
                 const future = ['maturity_date', 'sip_end_date'].includes(field.name);
@@ -348,9 +400,18 @@ export function InvestmentFormPage({ mode = 'create' }) {
                     error={fieldError('opened_on') || fieldError('purchase.txn_date')}
                     onChange={(event) => setField('opened_on', event.target.value)}
                   />
+                  {byWeight && (
+                    <SelectInput
+                      label="Rate quoted"
+                      options={RATE_BASIS_OPTIONS}
+                      value={current.rateBasis}
+                      onChange={(event) => setField('rateBasis', event.target.value)}
+                      hint="Jewellers quote per 10 grams; digital gold is usually per gram. Enter the rate exactly as you were quoted it."
+                    />
+                  )}
                   <div className="grid-2">
                     <NumberInput
-                      label={schema.quantity.label}
+                      label={quantityLabel}
                       placeholder={schema.quantity.placeholder}
                       required
                       decimals={schema.quantity.decimals}
@@ -359,15 +420,22 @@ export function InvestmentFormPage({ mode = 'create' }) {
                       onChange={(event) => setField('quantity', event.target.value)}
                     />
                     <NumberInput
-                      label={schema.price.label}
+                      label={priceLabel}
                       prefix="₹"
                       required
                       decimals={schema.price.decimals}
                       value={current.price}
+                      hint={perGramHint(current.price)}
                       error={fieldError('price') || fieldError('purchase.price_per_unit')}
                       onChange={(event) => setField('price', event.target.value)}
                     />
                   </div>
+                  {byWeight && cost > 0 && (
+                    <p className="faint">
+                      Total for {current.quantity} g:{' '}
+                      <strong className="num">{currency(cost)}</strong>
+                    </p>
+                  )}
                   <NumberInput
                     label={schema.charges.label}
                     prefix="₹"
@@ -378,9 +446,9 @@ export function InvestmentFormPage({ mode = 'create' }) {
                     onChange={(event) => setField('charges', event.target.value)}
                   />
                   <NumberInput
-                    label={schema.currentPrice.label}
+                    label={currentPriceLabel}
                     prefix="₹"
-                    hint={schema.currentPrice.hint}
+                    hint={perGramHint(current.currentPrice) || schema.currentPrice.hint}
                     decimals={schema.currentPrice.decimals ?? 2}
                     value={current.currentPrice}
                     error={fieldError('currentPrice') || fieldError('current_price')}

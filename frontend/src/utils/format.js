@@ -94,7 +94,7 @@ export const CATEGORY_LABELS = {
   STOCK: 'Stocks',
   MUTUAL_FUND: 'Mutual funds',
   FIXED_DEPOSIT: 'Fixed deposits',
-  GOLD: 'Gold',
+  GOLD: 'Commodities',
 };
 
 /** Where a "current value" came from, in words the user can act on. */
@@ -103,7 +103,7 @@ export const VALUATION_NOTES = {
   API: null, // shown as a "Live price" badge instead of a warning
   COST: 'No price recorded yet — showing what you paid.',
   REFERENCE:
-    'Indicative international gold price, converted to rupees per gram. It excludes import duty, GST and making charges, so local retail value is typically higher.',
+    'Indicative Indian rate per gram: international spot landed here through customs duty and GST, scaled to the purity recorded above. It carries no making charge, so a jeweller buying back will pay less.',
   ESTIMATED: 'Estimated from the interest rate, not a market price.',
   CLOSED: null,
 };

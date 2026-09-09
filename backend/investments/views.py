@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 
 from django.db import transaction as db_transaction
 from django.db.models import Q
@@ -12,6 +13,7 @@ from rest_framework.views import APIView
 from accounts.models import Family
 from accounts.permissions import IsAdminRole
 from accounts.scoping import visible_users
+from config.params import date_param, int_param
 
 from . import churn, metrics, prices, reports, sip
 from .models import (
@@ -29,6 +31,7 @@ from .models import (
 from .serializers import (
     BuySerializer,
     CloseSerializer,
+    MarketPriceSerializer,
     InvestmentCreateSerializer,
     InvestmentDetailSerializer,
     InvestmentSerializer,
@@ -70,7 +73,7 @@ def _transactions_payload(investment):
 
 def _owner_filter(request):
     """The `owner` query parameter, honoured only for admins."""
-    owner = request.query_params.get("owner")
+    owner = int_param(request.query_params, "owner")
     return owner if owner and request.user.is_admin else None
 
 
@@ -81,7 +84,7 @@ def _family_filter(request):
     `visible_investments`, so their request never needs to name one - and a
     name they do send is ignored rather than trusted.
     """
-    family = request.query_params.get("family")
+    family = int_param(request.query_params, "family")
     return family if family and request.user.is_super_admin else None
 
 
@@ -125,10 +128,12 @@ class InvestmentViewSet(viewsets.ModelViewSet):
                 | Q(fixed_deposit_detail__institution__icontains=search)
             )
 
-        if params.get("date_from"):
-            queryset = queryset.filter(opened_on__gte=params["date_from"])
-        if params.get("date_to"):
-            queryset = queryset.filter(opened_on__lte=params["date_to"])
+        date_from = date_param(params, "date_from")
+        if date_from:
+            queryset = queryset.filter(opened_on__gte=date_from)
+        date_to = date_param(params, "date_to")
+        if date_to:
+            queryset = queryset.filter(opened_on__lte=date_to)
 
         ordering = params.get("ordering") or "-opened_on"
         if ordering.lstrip("-") in ORDERABLE:
@@ -259,6 +264,11 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         frozen onto the row: the original purchase is never touched.
         """
         investment = self.get_object()
+        # Same gate as `buy`: a position closed without a sale still has units
+        # in the ledger, and selling out of it would silently reopen it.
+        if investment.status != Status.ACTIVE:
+            raise ValidationError({"detail": "This investment is closed."})
+
         serializer = SellSerializer(data=request.data, context={"investment": investment})
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -305,9 +315,28 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         investment.save(update_fields=["status", "closed_on", "notes", "updated_at"])
         return self._respond_with(investment)
 
+    def _markable(self):
+        """The open holdings a rate may be written onto, for this caller.
+
+        A rate is a market fact, but whose books it lands in is still an
+        authorisation question - so the peer set comes out of the same scoping
+        helper as every other read, never `.objects.all()`.
+        """
+        return prices.priceable(
+            reports.loaded(reports.visible_investments(self.request.user)).filter(
+                status=Status.ACTIVE
+            )
+        )
+
     @action(detail=True, methods=["get", "post"])
     def valuations(self, request, pk=None):
-        """Price marks. POST re-marks a date; FDs are formula-valued and reject marks."""
+        """Price marks. POST re-marks a date; FDs are formula-valued and reject marks.
+
+        The rate is applied to every holding priced off the same market, not
+        just this one: a gram of gold is worth a gram of gold, so marking one
+        bar and leaving the other at last month's rate would report a portfolio
+        that does not exist. Each peer is scaled by its own purity.
+        """
         investment = self.get_object()
 
         if request.method == "GET":
@@ -320,16 +349,30 @@ class InvestmentViewSet(viewsets.ModelViewSet):
 
         serializer = ValuationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        Valuation.objects.update_or_create(
-            investment=investment,
-            as_of=serializer.validated_data["as_of"],
-            defaults={
-                "price_per_unit": serializer.validated_data["price_per_unit"],
-                "source": ValuationSource.MANUAL,
-                "created_by": request.user,
-            },
+
+        # Entered against this holding, so read it as this holding's own price
+        # and back out the shared rate it implies before spreading it.
+        reference = prices.to_reference(investment, serializer.validated_data["price_per_unit"])
+        marked = prices.mark_group(
+            prices.peers(investment, self._markable()),
+            reference,
+            serializer.validated_data["as_of"],
+            request.user,
         )
-        return self._respond_with(investment)
+
+        response = self._respond_with(investment)
+        response.data["marked"] = {
+            "count": len(marked),
+            "group": prices.plan_key(investment),
+            "group_label": (
+                prices.group_label(prices.plan_key(investment))
+                if prices.plan_key(investment)
+                else None
+            ),
+            "reference": reference.quantize(Decimal("0.0001")),
+            "holdings": [row["name"] for row in marked],
+        }
+        return response
 
     @action(detail=True, methods=["get", "post"], url_path="sip-instalments")
     def sip_instalments(self, request, pk=None):
@@ -528,6 +571,58 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         return self._respond_with(investment)
 
 
+class MarketPriceView(APIView):
+    """Rates by market rather than by holding.
+
+    GET lists every price group the caller holds something in - one row per
+    market, with the rate currently in force and how many holdings it covers.
+    POST sets one, which is the same write the per-holding mark performs; the
+    two are deliberately the same operation reached from either end.
+    """
+
+    throttle_scope = "write"
+
+    def _markable(self):
+        return prices.priceable(
+            reports.loaded(reports.visible_investments(self.request.user)).filter(
+                status=Status.ACTIVE
+            )
+        )
+
+    def get(self, request):
+        return Response({"groups": prices.groups_in_scope(self._markable())})
+
+    def post(self, request):
+        serializer = MarketPriceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        group = serializer.validated_data["group"]
+
+        holdings = [item for item in self._markable() if prices.plan_key(item) == group]
+        if not holdings:
+            # Not "forbidden": a group the caller holds nothing in simply is not
+            # theirs to see, the same 404 rule the rest of the API follows.
+            raise Http404
+
+        marked = prices.mark_group(
+            holdings,
+            serializer.validated_data["price_per_unit"],
+            serializer.validated_data.get("as_of") or date.today(),
+            request.user,
+        )
+        return Response(
+            {
+                "group": group,
+                "group_label": prices.group_label(group),
+                "count": len(marked),
+                "holdings": marked,
+                "detail": (
+                    f"{prices.group_label(group)} set for {len(marked)} "
+                    f"{'holding' if len(marked) == 1 else 'holdings'}."
+                ),
+            }
+        )
+
+
 class SecuritySearchView(APIView):
     """Type-ahead over the locally mirrored exchange listing.
 
@@ -542,7 +637,7 @@ class SecuritySearchView(APIView):
             return Response([])
 
         try:
-            limit = min(int(request.query_params.get("limit", 12)), 25)
+            limit = max(1, min(int(request.query_params.get("limit", 12)), 25))
         except (TypeError, ValueError):
             limit = 12
 

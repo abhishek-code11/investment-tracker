@@ -27,6 +27,16 @@ export const investments = {
   sipPost: (id) => api.post(`/investments/${id}/sip-instalments/`),
 };
 
+/**
+ * Rates by market rather than by holding: one gold rate covers every gold
+ * holding, so this is the shape the user actually has.
+ */
+export const marketPrices = {
+  list: (options) => api.get('/market-prices/', options),
+  set: (group, price_per_unit, as_of) =>
+    api.post('/market-prices/', { group, price_per_unit, as_of }),
+};
+
 export const securities = {
   search: (q, kind, options) => api.get('/securities/', { ...options, params: { q, kind } }),
 };

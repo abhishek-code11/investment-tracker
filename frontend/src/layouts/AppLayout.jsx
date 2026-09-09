@@ -1,11 +1,20 @@
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../features/auth/AuthContext';
 import { ThemeToggle } from '../features/theme/ThemeToggle';
-import { ChartIcon, HomeIcon, HouseIcon, ListIcon, UserIcon, UsersIcon } from '../components/Icons';
+import {
+  ChartIcon,
+  HomeIcon,
+  HouseIcon,
+  ListIcon,
+  TagIcon,
+  UserIcon,
+  UsersIcon,
+} from '../components/Icons';
 
 const NAV = [
   { to: '/', label: 'Home', Icon: HomeIcon, end: true },
   { to: '/investments', label: 'Investments', Icon: ListIcon },
+  { to: '/market-rates', label: 'Rates', Icon: TagIcon },
   { to: '/reports', label: 'Reports', Icon: ChartIcon },
   { to: '/users', label: 'Users', Icon: UsersIcon, adminOnly: true },
   { to: '/families', label: 'Families', Icon: HouseIcon, superAdminOnly: true },
@@ -16,6 +25,7 @@ const TITLES = {
   '/': 'Portfolio',
   '/investments': 'Investments',
   '/investments/new': 'Add investment',
+  '/market-rates': 'Market rates',
   '/reports': 'Reports',
   '/users': 'Members',
   '/families': 'Families',

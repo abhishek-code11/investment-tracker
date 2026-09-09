@@ -527,3 +527,78 @@ class RoleSemanticsTests(APITestCase):
         from investments.reports import visible_investments
 
         self.assertEqual(list(visible_investments(stray)), [mine])
+
+
+class SuperAdminInsideAFamilyTests(APITestCase):
+    """A super admin who belongs to a family is still inside it.
+
+    They therefore appear in a family admin's roster, which is right for
+    reading. It was not right for `reset-password`: setting a super admin's
+    credential is a way to sign in as one, and that was the one privileged
+    route with no check on the *target*. Changing their role was already
+    refused in `check_assignment`; this is the same rule for the password.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.family = Family.objects.create(name="Desai")
+        cls.admin = User.objects.create_user(
+            username="desai_admin",
+            email="desai.admin@example.test",
+            password=PASSWORD,
+            role=Role.FAMILY_ADMIN,
+            family=cls.family,
+        )
+        # A super admin who happens to live in the household.
+        cls.root = User.objects.create_user(
+            username="resident_root",
+            email="resident.root@example.test",
+            password=PASSWORD,
+            role=Role.SUPER_ADMIN,
+            family=cls.family,
+        )
+        cls.member = User.objects.create_user(
+            username="ravi", email="ravi@example.test", password=PASSWORD, family=cls.family
+        )
+
+    def _reset(self, target):
+        return self.client.post(
+            reverse("user-reset-password", kwargs={"pk": target.pk}),
+            {"new_password": "a-brand-new-passphrase"},
+            format="json",
+        )
+
+    def test_family_admin_cannot_reset_a_super_admins_password(self):
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self._reset(self.root).status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.root.refresh_from_db()
+        self.assertFalse(self.root.check_password("a-brand-new-passphrase"))
+        self.assertTrue(self.root.check_password(PASSWORD))
+
+    def test_family_admin_can_still_reset_an_ordinary_member(self):
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self._reset(self.member).status_code, status.HTTP_204_NO_CONTENT)
+        self.member.refresh_from_db()
+        self.assertTrue(self.member.check_password("a-brand-new-passphrase"))
+
+    def test_a_super_admin_can_reset_another_super_admin(self):
+        self.client.force_authenticate(self.root)
+        other = User.objects.create_user(
+            username="other_root",
+            email="other.root@example.test",
+            password=PASSWORD,
+            role=Role.SUPER_ADMIN,
+        )
+        self.assertEqual(self._reset(other).status_code, status.HTTP_204_NO_CONTENT)
+
+    def test_family_admin_still_cannot_edit_a_super_admins_account(self):
+        self.client.force_authenticate(self.admin)
+        response = self.client.patch(
+            reverse("user-detail", kwargs={"pk": self.root.pk}),
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.root.refresh_from_db()
+        self.assertTrue(self.root.is_active)

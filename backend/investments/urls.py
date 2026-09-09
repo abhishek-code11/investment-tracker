@@ -7,6 +7,7 @@ from .views import (
     DashboardView,
     HistoryReportView,
     InvestmentViewSet,
+    MarketPriceView,
     PerformanceReportView,
     SecuritySearchView,
     UserReportView,
@@ -18,6 +19,7 @@ router.register("investments", InvestmentViewSet, basename="investment")
 urlpatterns = [
     path("", include(router.urls)),
     path("securities/", SecuritySearchView.as_view(), name="security-search"),
+    path("market-prices/", MarketPriceView.as_view(), name="market-prices"),
     path("dashboard/", DashboardView.as_view(), name="dashboard"),
     path("reports/categories/", CategoryReportView.as_view(), name="report-categories"),
     path("reports/users/", UserReportView.as_view(), name="report-users"),

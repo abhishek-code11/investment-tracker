@@ -163,6 +163,13 @@ def _lot_rows(pairs, as_of):
                 holding_class = "SHORT_TERM"
                 days_to_long_term = threshold - held["days"]
 
+            tax_now = _indicative_tax(gain, holding_class, profile)
+            tax_long = (
+                _indicative_tax(gain, "LONG_TERM", profile)
+                if holding_class == "SHORT_TERM"
+                else None
+            )
+
             rows.append(
                 {
                     "investment_id": investment.id,
@@ -186,10 +193,13 @@ def _lot_rows(pairs, as_of):
                     "tax_basis": profile["basis"],
                     "priced": priced,
                     "valuation_source": summary["valuation_source"],
-                    "tax_if_sold_now": _indicative_tax(gain, holding_class, profile),
-                    "tax_if_long_term": (
-                        _indicative_tax(gain, "LONG_TERM", profile)
-                        if holding_class == "SHORT_TERM"
+                    "tax_if_sold_now": tax_now,
+                    "tax_if_long_term": tax_long,
+                    # What waiting is worth. Worked out here so the UI never
+                    # subtracts one money figure from another of its own.
+                    "tax_saved_by_waiting": (
+                        metrics.money(tax_now - tax_long)
+                        if tax_now is not None and tax_long is not None
                         else None
                     ),
                 }
@@ -213,7 +223,18 @@ def _indicative_tax(gain, holding_class, profile):
 
 
 def _realised_this_year(pairs, year):
-    """Gains already booked in this financial year, split by holding period."""
+    """Gains already booked in this financial year, split by holding period.
+
+    The holding period is taken from the purchases each sale *actually* drew on,
+    re-derived by replaying the ledger. Reading it off the position's opening
+    date instead looks equivalent and is not: once an earlier sale has eaten the
+    first purchase, a later FIFO sale comes out of a much newer lot, and dating
+    it from the opening date reports a short-term gain as long-term - taxed at
+    the wrong rate, and charged against an exemption it should not touch.
+
+    A sale that spans two lots is split between them, because one sale really
+    can be part long-term and part short.
+    """
     short_term = ZERO
     long_term = ZERO
     equity_long_term = ZERO
@@ -223,39 +244,54 @@ def _realised_this_year(pairs, year):
         profile = tax_profile(investment)
         threshold = profile["long_term_days"]
 
-        for txn in investment.transactions.all():
-            if txn.kind != "SELL" or txn.realized_gain is None:
+        for record in metrics.build_lots(list(investment.transactions.all()))["sales"]:
+            txn = record["sale"]
+            if txn.realized_gain is None:
                 continue
             if not (year["start"] <= txn.txn_date <= year["end"]):
                 continue
 
-            # Which purchase these units came from decides the holding period.
-            bought_on = (
-                txn.source_lot.txn_date if txn.source_lot_id else investment.opened_on
-            )
-            days = (txn.txn_date - bought_on).days
-            is_long = threshold is not None and days >= threshold
+            pieces = metrics.gain_pieces(txn, record["consumed"])
+            if not pieces:
+                # Nothing matched - an oversold ledger, which `ledger_problem`
+                # refuses to create. Report the sale whole rather than dropping
+                # a realised gain, dated from the position as the best available.
+                pieces = [
+                    {
+                        "lot": None,
+                        "quantity": txn.quantity,
+                        "proceeds": txn.amount,
+                        "gain": txn.realized_gain,
+                    }
+                ]
 
-            if is_long:
-                long_term += txn.realized_gain
-                if profile["equity_oriented"]:
-                    equity_long_term += txn.realized_gain
-            else:
-                short_term += txn.realized_gain
+            for piece in pieces:
+                bought_on = piece["lot"].txn_date if piece["lot"] else investment.opened_on
+                days = (txn.txn_date - bought_on).days
+                is_long = threshold is not None and days >= threshold
+                gain = piece["gain"]
 
-            events.append(
-                {
-                    "investment_id": investment.id,
-                    "name": investment.name,
-                    "category": investment.category,
-                    "sold_on": txn.txn_date,
-                    "units": txn.quantity,
-                    "proceeds": txn.amount,
-                    "realized_gain": txn.realized_gain,
-                    "holding_days": days,
-                    "holding_class": "LONG_TERM" if is_long else "SHORT_TERM",
-                }
-            )
+                if is_long:
+                    long_term += gain
+                    if profile["equity_oriented"]:
+                        equity_long_term += gain
+                else:
+                    short_term += gain
+
+                events.append(
+                    {
+                        "investment_id": investment.id,
+                        "name": investment.name,
+                        "category": investment.category,
+                        "sold_on": txn.txn_date,
+                        "purchased_on": bought_on,
+                        "units": piece["quantity"],
+                        "proceeds": piece["proceeds"],
+                        "realized_gain": gain,
+                        "holding_days": days,
+                        "holding_class": "LONG_TERM" if is_long else "SHORT_TERM",
+                    }
+                )
 
     used = min(max(equity_long_term, ZERO), LTCG_EXEMPTION)
     return {
