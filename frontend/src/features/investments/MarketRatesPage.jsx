@@ -4,6 +4,7 @@ import { marketPrices as marketPricesApi } from '../../api/endpoints';
 import { useResource } from '../../hooks/useResource';
 import { Alert, Button, Card, Skeleton, StatePanel } from '../../components/Ui';
 import { DateInput, NumberInput, SelectInput } from '../../components/Field';
+import { SearchIcon } from '../../components/Icons';
 import { currency, formatDate, percent, today, toneOf } from '../../utils/format';
 import {
   RATE_BASIS_OPTIONS,
@@ -31,6 +32,7 @@ export function MarketRatesPage() {
   const [asOf, setAsOf] = useState(today());
   const [drafts, setDrafts] = useState({});
   const [showMarkets, setShowMarkets] = useState(false);
+  const [query, setQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState(null);
 
@@ -92,8 +94,21 @@ export function MarketRatesPage() {
     reload();
   };
 
-  const metals = groups.filter((group) => group.kind === 'METAL');
-  const markets = groups.filter((group) => group.kind !== 'METAL');
+  // Every market is already in hand, so filtering here beats a round trip. Matches the
+  // market's own name and the holdings priced off it, so "chain" finds Gold.
+  const needle = query.trim().toLowerCase();
+  const shown = needle
+    ? groups.filter((group) =>
+        [group.name, group.label, group.key, ...(group.names || [])]
+          .join(' ')
+          .toLowerCase()
+          .includes(needle),
+      )
+    : groups;
+  const metals = shown.filter((group) => group.kind === 'METAL');
+  const markets = shown.filter((group) => group.kind !== 'METAL');
+  // A search is itself a request to see what matched, folded away or not.
+  const marketsOpen = showMarkets || Boolean(needle);
 
   if (status === 'loading' && !data) {
     return (
@@ -154,6 +169,18 @@ export function MarketRatesPage() {
             />
           </Card>
 
+          <div className="prefix-wrap">
+            <SearchIcon className="prefix" style={{ width: 17, height: 17 }} />
+            <input
+              className="control"
+              type="search"
+              placeholder="Search by share, fund, metal or holding name"
+              aria-label="Search rates"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </div>
+
           {metals.length > 0 && (
             <div className="stack-sm">
               <h2 style={{ fontSize: 15, fontWeight: 640 }}>Metals</h2>
@@ -178,10 +205,10 @@ export function MarketRatesPage() {
                   size="sm"
                   onClick={() => setShowMarkets((value) => !value)}
                 >
-                  {showMarkets ? 'Hide' : `Show ${markets.length}`}
+                  {marketsOpen ? 'Hide' : `Show ${markets.length}`}
                 </Button>
               </div>
-              {showMarkets &&
+              {marketsOpen &&
                 markets.map((group) => (
                   <RateRow
                     key={group.key}
@@ -192,6 +219,13 @@ export function MarketRatesPage() {
                   />
                 ))}
             </div>
+          )}
+
+          {needle && !metals.length && !markets.length && (
+            <StatePanel
+              title="No matches"
+              message={`Nothing here is called "${query.trim()}". Try a different search.`}
+            />
           )}
 
           <div className="sticky-actions">

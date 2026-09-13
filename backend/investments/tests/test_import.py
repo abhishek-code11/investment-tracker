@@ -1,0 +1,538 @@
+"""Importing a broker's tradebook.
+
+The tests that matter here are the ones about not guessing: an unrecognised
+file must ask rather than pick, a second upload of the same file must add
+nothing, and a sale whose purchase is not in the file must be refused rather
+than given an invented cost.
+"""
+
+import io
+from decimal import Decimal
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.urls import reverse
+from rest_framework import status
+
+from accounts.models import Family, Role, User
+from investments import brokers
+from investments.models import Category, Investment, Transaction, TransactionKind
+
+from .test_api import BaseAPITestCase, PASSWORD
+
+ZERODHA_HEADERS = [
+    "symbol",
+    "isin",
+    "trade_date",
+    "exchange",
+    "segment",
+    "series",
+    "trade_type",
+    "quantity",
+    "price",
+    "trade_id",
+    "order_id",
+]
+
+UPSTOX_HEADERS = [
+    "Company",
+    "Scrip Code",
+    "ISIN",
+    "Exchange",
+    "Segment",
+    "Trade Date",
+    "Trade Num",
+    "Trade Time",
+    "Side",
+    "Quantity",
+    "Price",
+]
+
+
+def zerodha_rows(rows):
+    """A Kite tradebook: two title lines, then the table."""
+    return [
+        ["Tradebook for AB1234"],
+        [],
+        ZERODHA_HEADERS,
+        *rows,
+    ]
+
+
+def csv_upload(rows, name="tradebook.csv"):
+    buffer = io.StringIO()
+    for row in rows:
+        buffer.write(",".join(str(cell) for cell in row) + "\n")
+    return SimpleUploadedFile(name, buffer.getvalue().encode("utf-8"), content_type="text/csv")
+
+
+def xlsx_upload(rows, name="tradebook.xlsx", sheet_name="Trades"):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = sheet_name
+    for row in rows:
+        sheet.append(list(row))
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return SimpleUploadedFile(
+        name,
+        buffer.getvalue(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+def zerodha_trade(symbol="INFY", isin="INE009A01021", when="2024-02-05", side="buy", qty=10, price="1500", trade_id="10001", segment="EQ"):
+    return [symbol, isin, when, "NSE", segment, "EQ", side, qty, price, trade_id, "70001"]
+
+
+def upstox_trade(symbol="TCS", when="05-02-2024", side="BUY", qty=5, price="3500", trade_num="55001"):
+    return ["Tata Consultancy Services", symbol, "INE467B01029", "NSE", "EQ", when, trade_num, "10:31:02", side, qty, price]
+
+
+class DetectionTests(BaseAPITestCase):
+    """Whose file is this? Answered from the workbook, never the filename."""
+
+    def detect(self, upload, **extra):
+        self.login(self.alice)
+        response = self.client.post(reverse("imports"), {"file": upload, **extra}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        return response.json()
+
+    def test_recognises_a_zerodha_tradebook_under_a_meaningless_filename(self):
+        body = self.detect(csv_upload(zerodha_rows([zerodha_trade()]), name="download (3).csv"))
+        detection = body["detection"]
+        self.assertEqual(detection["broker"], "ZERODHA")
+        self.assertEqual(detection["report"], "TRADEBOOK")
+        self.assertFalse(detection["needs_choice"])
+        self.assertGreaterEqual(detection["confidence"], 0.7)
+        # Reported back in the file's own words, so the mapping can be checked.
+        self.assertEqual(detection["columns"]["quantity"], "quantity")
+        self.assertEqual(detection["columns"]["kind"], "trade_type")
+
+    def test_recognises_an_upstox_workbook_by_its_columns(self):
+        body = self.detect(xlsx_upload([UPSTOX_HEADERS, upstox_trade()], name="report.xlsx"))
+        self.assertEqual(body["detection"]["broker"], "UPSTOX")
+        self.assertEqual(body["detection"]["columns"]["symbol"], "Scrip Code")
+        self.assertEqual(body["preview"]["totals"]["trades"], 1)
+
+    def test_a_zerodha_file_named_upstox_is_still_a_zerodha_file(self):
+        body = self.detect(csv_upload(zerodha_rows([zerodha_trade()]), name="upstox-tradebook.csv"))
+        self.assertEqual(body["detection"]["broker"], "ZERODHA")
+
+    def test_asks_rather_than_guesses_when_the_columns_are_unfamiliar(self):
+        rows = [["Instrument", "Bought On", "Units", "Rate"], ["INFY", "2024-02-05", 10, 1500]]
+        body = self.detect(csv_upload(rows))
+        self.assertIsNone(body["detection"]["broker"])
+        self.assertTrue(body["detection"]["needs_choice"])
+        self.assertTrue(body["detection"]["reason"])
+        self.assertNotIn("preview", body)  # nothing is parsed on a guess
+        self.assertEqual(
+            {choice["broker"] for choice in body["detection"]["choices"]}, {"ZERODHA", "UPSTOX"}
+        )
+
+    def test_the_user_can_name_the_broker_when_we_would_not(self):
+        rows = [
+            ["Symbol", "Trade Date", "Trade Type", "Quantity", "Price"],
+            ["INFY", "2024-02-05", "buy", 10, 1500],
+        ]
+        unsure = self.detect(csv_upload(rows))
+        self.assertTrue(unsure["detection"]["needs_choice"])
+
+        told = self.detect(csv_upload(rows), broker="ZERODHA")
+        self.assertEqual(told["detection"]["broker"], "ZERODHA")
+        self.assertEqual(told["preview"]["totals"]["trades"], 1)
+
+    def test_a_file_missing_a_required_column_is_not_that_report(self):
+        # Every Zerodha heading it has is right; without a price it is still
+        # not a tradebook, and no amount of other matches makes it one.
+        headers = [h for h in ZERODHA_HEADERS if h != "price"]
+        rows = [headers, ["INFY", "INE009A01021", "2024-02-05", "NSE", "EQ", "EQ", "buy", 10, "10001", "70001"]]
+        body = self.detect(csv_upload(rows))
+        self.assertIsNone(body["detection"]["broker"])
+        self.assertIn("price", body["detection"]["reason"])
+
+
+class PreviewTests(BaseAPITestCase):
+    def preview(self, upload, **extra):
+        self.login(self.alice)
+        response = self.client.post(reverse("imports"), {"file": upload, **extra}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        return response.json()
+
+    def test_preview_writes_nothing(self):
+        self.preview(csv_upload(zerodha_rows([zerodha_trade()])))
+        self.assertEqual(Investment.objects.count(), 0)
+        self.assertEqual(Transaction.objects.count(), 0)
+
+    def test_preview_says_what_each_instrument_would_do(self):
+        body = self.preview(
+            csv_upload(
+                zerodha_rows(
+                    [
+                        zerodha_trade(qty=10, price="1500", trade_id="1"),
+                        zerodha_trade(qty=5, price="1600", trade_id="2", when="2024-03-05"),
+                        zerodha_trade(symbol="TCS", isin="INE467B01029", qty=2, price="3500", trade_id="3"),
+                    ]
+                )
+            )
+        )
+        groups = {group["symbol"]: group for group in body["preview"]["groups"]}
+        self.assertEqual(groups["INFY"]["action"], "CREATE")
+        self.assertEqual(groups["INFY"]["new_trades"], 2)
+        self.assertEqual(groups["INFY"]["units_in"], "15.000000")
+        self.assertEqual(groups["INFY"]["invested"], "23000.00")
+        self.assertEqual(body["preview"]["totals"]["new_holdings"], 2)
+        self.assertEqual(body["preview"]["totals"]["trades"], 3)
+
+    def test_non_equity_rows_are_skipped_with_a_reason(self):
+        body = self.preview(
+            csv_upload(
+                zerodha_rows(
+                    [
+                        zerodha_trade(trade_id="1"),
+                        zerodha_trade(symbol="NIFTY24FEB22000CE", segment="FO", trade_id="2"),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(body["preview"]["totals"]["trades"], 1)
+        problems = body["preview"]["row_problems"]
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not an equity trade", problems[0]["reason"])
+
+    def test_unreadable_rows_are_reported_rather_than_guessed_at(self):
+        body = self.preview(
+            csv_upload(
+                zerodha_rows(
+                    [
+                        zerodha_trade(trade_id="1"),
+                        zerodha_trade(when="not a date", trade_id="2"),
+                        zerodha_trade(side="transfer", trade_id="3"),
+                        zerodha_trade(qty=0, trade_id="4"),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(body["preview"]["totals"]["trades"], 1)
+        self.assertEqual(len(body["preview"]["row_problems"]), 3)
+
+    def test_a_sale_with_no_purchase_in_the_file_blocks_that_instrument(self):
+        body = self.preview(
+            csv_upload(zerodha_rows([zerodha_trade(side="sell", qty=10, trade_id="1")]))
+        )
+        group = body["preview"]["groups"][0]
+        self.assertEqual(group["action"], "SKIP")
+        self.assertIn("never bought", group["problem"])
+        self.assertEqual(body["preview"]["totals"]["trades"], 0)
+        self.assertEqual(body["preview"]["totals"]["blocked"], 1)
+
+
+class CommitTests(BaseAPITestCase):
+    def commit(self, upload, user=None, **extra):
+        self.login(user or self.alice)
+        response = self.client.post(
+            reverse("imports"), {"file": upload, "confirm": "true", **extra}, format="multipart"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        return response.json()
+
+    def test_creates_the_holding_and_its_trades(self):
+        body = self.commit(
+            csv_upload(
+                zerodha_rows(
+                    [
+                        zerodha_trade(qty=10, price="1500", trade_id="1", when="2024-02-05"),
+                        zerodha_trade(qty=5, price="1700", trade_id="2", when="2024-03-05"),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(body["applied"]["holdings_created"], 1)
+        self.assertEqual(body["applied"]["trades_added"], 2)
+
+        investment = Investment.objects.get()
+        self.assertEqual(investment.owner, self.alice)
+        self.assertEqual(investment.category, Category.STOCK)
+        self.assertEqual(investment.stock_detail.symbol, "INFY")
+        self.assertEqual(investment.stock_detail.isin, "INE009A01021")
+        # The position opens on its earliest purchase, not on the upload date.
+        self.assertEqual(str(investment.opened_on), "2024-02-05")
+        self.assertEqual(investment.transactions.count(), 2)
+        refs = [txn.external_ref for txn in investment.transactions.all()]
+        self.assertTrue(all(ref.startswith("ZERODHA:") for ref in refs))
+        self.assertEqual(len(set(refs)), 2)
+
+    def test_importing_the_same_file_twice_changes_nothing(self):
+        rows = zerodha_rows([zerodha_trade(trade_id="1"), zerodha_trade(trade_id="2", when="2024-03-05")])
+        self.commit(csv_upload(rows))
+        again = self.commit(csv_upload(rows))
+
+        self.assertEqual(again["applied"]["trades_added"], 0)
+        self.assertEqual(again["applied"]["holdings_created"], 0)
+        self.assertEqual(again["preview"]["totals"]["duplicates"], 2)
+        self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_a_second_file_adds_to_the_holding_it_already_matches(self):
+        self.commit(csv_upload(zerodha_rows([zerodha_trade(qty=10, trade_id="1")])))
+        body = self.commit(
+            csv_upload(zerodha_rows([zerodha_trade(qty=4, price="1800", trade_id="9", when="2024-06-05")]))
+        )
+        self.assertEqual(body["applied"]["holdings_created"], 0)
+        self.assertEqual(body["applied"]["holdings_updated"], 1)
+        self.assertEqual(Investment.objects.count(), 1)
+        self.assertEqual(Investment.objects.get().transactions.count(), 2)
+
+    def test_a_sale_books_the_same_fifo_gain_as_selling_by_hand(self):
+        body = self.commit(
+            csv_upload(
+                zerodha_rows(
+                    [
+                        zerodha_trade(qty=10, price="1000", trade_id="1", when="2024-02-05"),
+                        zerodha_trade(qty=10, price="1200", trade_id="2", when="2024-03-05"),
+                        zerodha_trade(qty=12, price="1500", trade_id="3", when="2024-06-05", side="sell"),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(body["applied"]["trades_added"], 3)
+        sale = Transaction.objects.get(kind=TransactionKind.SELL)
+        # FIFO: 10 units at 1000 + 2 at 1200 = 12400 of cost against 18000.
+        self.assertEqual(sale.cost_basis, Decimal("12400.00"))
+        self.assertEqual(sale.realized_gain, Decimal("5600.00"))
+        self.assertEqual(sale.amount, Decimal("18000.00"))
+
+    def test_selling_out_completely_closes_the_position(self):
+        self.commit(
+            csv_upload(
+                zerodha_rows(
+                    [
+                        zerodha_trade(qty=10, price="1000", trade_id="1", when="2024-02-05"),
+                        zerodha_trade(qty=10, price="1500", trade_id="2", when="2024-06-05", side="sell"),
+                    ]
+                )
+            )
+        )
+        investment = Investment.objects.get()
+        self.assertEqual(investment.status, "SOLD")
+        self.assertEqual(str(investment.closed_on), "2024-06-05")
+
+    def test_a_blocked_instrument_writes_nothing_while_the_rest_imports(self):
+        body = self.commit(
+            csv_upload(
+                zerodha_rows(
+                    [
+                        zerodha_trade(symbol="INFY", trade_id="1"),
+                        zerodha_trade(symbol="TCS", isin="INE467B01029", side="sell", trade_id="2"),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(body["applied"]["trades_added"], 1)
+        self.assertEqual([item.stock_detail.symbol for item in Investment.objects.all()], ["INFY"])
+
+    def test_one_trade_number_on_two_different_trades_is_two_trades(self):
+        """A real Upstox export reuses the trade number.
+
+        A stock split comes back as a sell of the old shares and a buy of the
+        new ones, both carrying the number of the original purchase; bonus rows
+        are all numbered "BONUS", across every scrip. Keying on the number alone
+        drops the second row of each pair.
+        """
+        rows = [UPSTOX_HEADERS]
+        rows.append(upstox_trade(qty=84, price="239.90", when="05-02-2026", trade_num="600655282"))
+        rows.append(
+            upstox_trade(qty=84, price="239.90", when="27-02-2026", side="SELL", trade_num="600655282")
+        )
+        rows.append(upstox_trade(qty=840, price="23.99", when="27-02-2026", trade_num="600655282"))
+        body = self.commit(xlsx_upload(rows))
+
+        self.assertEqual(body["applied"]["trades_added"], 3)
+        self.assertEqual(Investment.objects.get().transactions.count(), 3)
+        # ...and it is still idempotent.
+        self.assertEqual(self.commit(xlsx_upload(rows))["applied"]["trades_added"], 0)
+
+    def test_two_partial_fills_at_one_price_are_two_trades(self):
+        # A real Upstox export leaves Trade Num blank on some rows; two fills of
+        # one order then look identical, and treating the second as a duplicate
+        # would quietly lose the units.
+        rows = [UPSTOX_HEADERS]
+        rows.append(upstox_trade(qty=5, price="3500", trade_num=""))
+        rows.append(upstox_trade(qty=5, price="3500", trade_num=""))
+        body = self.commit(xlsx_upload(rows))
+
+        self.assertEqual(body["applied"]["trades_added"], 2)
+        self.assertEqual(Investment.objects.get().transactions.count(), 2)
+
+        # ...but the same file uploaded again is still the same two trades.
+        again = self.commit(xlsx_upload(rows))
+        self.assertEqual(again["applied"]["trades_added"], 0)
+        self.assertEqual(again["preview"]["totals"]["duplicates"], 2)
+
+    def test_an_upstox_workbook_imports_the_same_way(self):
+        body = self.commit(xlsx_upload([UPSTOX_HEADERS, upstox_trade(qty=5, price="3500")]))
+        self.assertEqual(body["detection"]["broker"], "UPSTOX")
+        investment = Investment.objects.get()
+        self.assertEqual(investment.name, "Tata Consultancy Services")
+        self.assertEqual(investment.stock_detail.symbol, "TCS")
+        self.assertTrue(investment.transactions.get().external_ref.startswith("UPSTOX:55001:"))
+        # dd-mm-yyyy, as Indian brokers write it.
+        self.assertEqual(str(investment.transactions.get().txn_date), "2024-02-05")
+
+
+class MatchingTests(BaseAPITestCase):
+    """Which holding a trade belongs to."""
+
+    def commit(self, upload):
+        self.login(self.alice)
+        response = self.client.post(
+            reverse("imports"), {"file": upload, "confirm": "true"}, format="multipart"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        return response.json()
+
+    def test_an_export_without_isins_still_matches_one_company(self):
+        # Upstox carries no ISIN column, so the security master supplies it -
+        # otherwise NSE and BSE rows for one company become two holdings.
+        from investments.models import Security, SecurityKind
+
+        Security.objects.create(
+            symbol="TCS", name="Tata Consultancy Services", isin="INE467B01029", exchange="NSE"
+        )
+        Security.objects.create(
+            symbol="532540", name="Tata Consultancy Services", isin="INE467B01029", exchange="BSE"
+        )
+        headers = [column for column in UPSTOX_HEADERS if column != "ISIN"]
+        rows = [headers]
+        for trade in (
+            upstox_trade(symbol="TCS", qty=5, trade_num="1"),
+            upstox_trade(symbol="532540", qty=3, trade_num="2"),
+        ):
+            rows.append([value for index, value in enumerate(trade) if UPSTOX_HEADERS[index] != "ISIN"])
+
+        body = self.commit(xlsx_upload(rows))
+        self.assertEqual(body["applied"]["holdings_created"], 1)
+        self.assertEqual(Investment.objects.get().transactions.count(), 2)
+
+    def test_a_trade_joins_a_holding_that_was_entered_by_hand(self):
+        existing = self.create_investment(self.alice)  # Infosys, symbol INFY
+        body = self.commit(
+            csv_upload(zerodha_rows([zerodha_trade(symbol="INFY", when="2024-06-05", trade_id="9")]))
+        )
+        self.assertEqual(body["applied"]["holdings_created"], 0)
+        self.assertEqual(body["applied"]["updated"][0]["id"], existing["id"])
+
+
+class ImportScopeTests(BaseAPITestCase):
+    """Whose books the trades land in is an authorisation question."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.family = Family.objects.create(name="Sharma")
+        cls.other_family = Family.objects.create(name="Rao")
+        cls.family_admin = User.objects.create_user(
+            username="fadmin",
+            email="fadmin@family.test",
+            password=PASSWORD,
+            role=Role.FAMILY_ADMIN,
+            family=cls.family,
+        )
+        cls.member = User.objects.create_user(
+            username="member", email="member@family.test", password=PASSWORD, family=cls.family
+        )
+        cls.outsider = User.objects.create_user(
+            username="outsider",
+            email="outsider@family.test",
+            password=PASSWORD,
+            family=cls.other_family,
+        )
+
+    def post(self, user, **extra):
+        self.login(user)
+        return self.client.post(
+            reverse("imports"),
+            {"file": csv_upload(zerodha_rows([zerodha_trade()])), "confirm": "true", **extra},
+            format="multipart",
+        )
+
+    def test_a_member_naming_another_owner_still_imports_into_their_own_books(self):
+        response = self.post(self.member, owner=self.outsider.id)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        self.assertEqual(Investment.objects.get().owner, self.member)
+
+    def test_a_family_admin_may_import_for_their_own_member(self):
+        response = self.post(self.family_admin, owner=self.member.id)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        self.assertEqual(Investment.objects.get().owner, self.member)
+
+    def test_a_family_admin_may_not_import_into_another_family(self):
+        response = self.post(self.family_admin, owner=self.outsider.id)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Investment.objects.count(), 0)
+
+    def test_anonymous_callers_are_turned_away(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.post(
+            reverse("imports"),
+            {"file": csv_upload(zerodha_rows([zerodha_trade()]))},
+            format="multipart",
+        )
+        self.assertIn(response.status_code, {401, 403})
+
+
+class FileTests(BaseAPITestCase):
+    def post(self, upload):
+        self.login(self.alice)
+        return self.client.post(reverse("imports"), {"file": upload}, format="multipart")
+
+    def test_a_missing_file_is_a_field_error(self):
+        self.login(self.alice)
+        response = self.client.post(reverse("imports"), {}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("file", response.json()["errors"])
+
+    def test_an_empty_file_says_so(self):
+        response = self.post(SimpleUploadedFile("empty.csv", b"", content_type="text/csv"))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_something_that_is_not_a_spreadsheet_says_so(self):
+        response = self.post(
+            SimpleUploadedFile("holiday.png", b"PK\x03\x04not-a-workbook", content_type="image/png")
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class ParserUnitTests(BaseAPITestCase):
+    """The parser on its own, where the edge cases are cheapest to state."""
+
+    def parse(self, rows):
+        sheets = [brokers.Sheet(name="", rows=rows)]
+        detection = brokers.detect(sheets)
+        return brokers.parse(sheets, detection)
+
+    def test_numbers_survive_indian_grouping_and_currency_marks(self):
+        trades, problems = self.parse(zerodha_rows([zerodha_trade(qty="1,000", price="1,234.50")]))
+        self.assertEqual(problems, [])
+        self.assertEqual(trades[0].quantity, Decimal("1000"))
+        self.assertEqual(trades[0].price_per_unit, Decimal("1234.50"))
+
+    def test_a_trade_dated_tomorrow_is_refused(self):
+        from datetime import date, timedelta
+
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        trades, problems = self.parse(zerodha_rows([zerodha_trade(when=tomorrow)]))
+        self.assertEqual(trades, [])
+        self.assertIn("future", problems[0]["reason"])
+
+    def test_rows_are_grouped_by_isin_not_by_ticker(self):
+        # A renamed ticker, same company: one holding, not two.
+        trades, _ = self.parse(
+            zerodha_rows(
+                [
+                    zerodha_trade(symbol="MINDTREE", trade_id="1"),
+                    zerodha_trade(symbol="LTIM", trade_id="2"),
+                ]
+            )
+        )
+        self.assertEqual(len({trade.key for trade in trades}), 1)

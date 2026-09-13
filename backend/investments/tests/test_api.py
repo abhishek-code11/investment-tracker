@@ -431,6 +431,27 @@ class DashboardAndReportTests(BaseAPITestCase):
         self.assertEqual(response.json()["totals"]["investment_count"], 1)
         self.assertEqual(response.json()["scope"]["user_name"], "bob")
 
+    def test_dashboard_timeline_range_comes_from_the_query(self):
+        self.login(self.alice)
+        for months in (1, 6, 12):
+            timeline = self.client.get(reverse("dashboard"), {"months": months}).json()["timeline"]
+            self.assertEqual(len(timeline), months)
+        # Asking for longer than the portfolio has existed is fine: the months
+        # before the first holding are dropped rather than plotted as zero.
+        long_view = self.client.get(reverse("dashboard"), {"months": 36}).json()["timeline"]
+        self.assertGreater(len(long_view), 12)
+        self.assertLess(len(long_view), 36)
+
+    def test_dashboard_timeline_range_is_clamped_not_trusted(self):
+        self.login(self.alice)
+        asked_for_centuries = self.client.get(reverse("dashboard"), {"months": 9999}).json()["timeline"]
+        ten_years = self.client.get(reverse("dashboard"), {"months": 120}).json()["timeline"]
+        self.assertEqual(asked_for_centuries, ten_years)
+        self.assertLessEqual(len(ten_years), 120)
+        # Junk falls back to a year rather than erroring.
+        junk = self.client.get(reverse("dashboard"), {"months": "all"}).json()["timeline"]
+        self.assertEqual(len(junk), 12)
+
     def test_category_report_ranks_best_and_worst(self):
         self.login(self.alice)
         self.create_investment(self.alice, stock_payload(name="Loser", current_price="500"))

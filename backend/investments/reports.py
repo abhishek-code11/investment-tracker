@@ -153,7 +153,9 @@ def value_timeline(investments, months=12, as_of=None):
         if not relevant and not points:
             continue
         totals = metrics.portfolio_totals(
-            [metrics.summarise(inv, as_of=point_date) for inv in relevant]
+            # Amounts only: the chart plots three sums and reads no rate, so the
+            # per-holding XIRR at each of twelve month ends is pure waste.
+            [metrics.summarise(inv, as_of=point_date, with_returns=False) for inv in relevant]
         )
         points.append(
             {

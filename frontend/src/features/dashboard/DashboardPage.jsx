@@ -9,11 +9,46 @@ import { Button, Card, Delta, Skeleton, StatePanel, Stat } from '../../component
 import { PlusIcon } from '../../components/Icons';
 import { CATEGORY_LABELS, currency, currencyCompact, formatDate, percent, toneOf } from '../../utils/format';
 
+// How far back the value chart looks. "All" is ten years, which the server
+// clamps to anyway; months with no holdings in them are dropped, not plotted.
+const TIMELINE_RANGES = [
+  { key: 6, label: '6M' },
+  { key: 12, label: '1Y' },
+  { key: 36, label: '3Y' },
+  { key: 120, label: 'All' },
+];
+
+const TREND_VIEWS = [
+  { key: 'value', label: 'Value vs invested' },
+  { key: 'gain', label: 'Gain' },
+];
+
+/** One row of chips, pressed state and all. */
+function ChipGroup({ label, options, value, onChange }) {
+  return (
+    <div className="chips" role="group" aria-label={label}>
+      {options.map((option) => (
+        <button
+          key={option.key}
+          type="button"
+          className="chip"
+          aria-pressed={value === option.key}
+          onClick={() => onChange(option.key)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function DashboardPage() {
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const [owner, setOwner] = useState(null);
   const [family, setFamily] = useState(null);
+  const [months, setMonths] = useState(12);
+  const [trendMode, setTrendMode] = useState('value');
 
   const changeFamily = (next) => {
     setFamily(next);
@@ -21,8 +56,8 @@ export function DashboardPage() {
   };
 
   const load = useCallback(
-    (options) => dashboardApi.load({ owner, family }, options),
-    [owner, family],
+    (options) => dashboardApi.load({ owner, family, months }, options),
+    [owner, family, months],
   );
   const { data, status, error, reload } = useResource(load);
 
@@ -155,7 +190,14 @@ export function DashboardPage() {
             <div className="card-head">
               <h2>Value over time</h2>
             </div>
-            <TrendChart points={timeline} />
+            <div
+              className="row-between"
+              style={{ gap: 8, flexWrap: 'wrap', marginBottom: 12 }}
+            >
+              <ChipGroup label="Range" options={TIMELINE_RANGES} value={months} onChange={setMonths} />
+              <ChipGroup label="Series" options={TREND_VIEWS} value={trendMode} onChange={setTrendMode} />
+            </div>
+            <TrendChart points={timeline} mode={trendMode} />
           </Card>
 
           {recent.length > 0 && (

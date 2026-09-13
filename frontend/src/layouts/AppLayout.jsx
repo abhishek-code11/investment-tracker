@@ -7,6 +7,7 @@ import {
   HouseIcon,
   ListIcon,
   TagIcon,
+  UploadIcon,
   UserIcon,
   UsersIcon,
 } from '../components/Icons';
@@ -15,6 +16,7 @@ const NAV = [
   { to: '/', label: 'Home', Icon: HomeIcon, end: true },
   { to: '/investments', label: 'Investments', Icon: ListIcon },
   { to: '/market-rates', label: 'Rates', Icon: TagIcon },
+  { to: '/import', label: 'Import', Icon: UploadIcon },
   { to: '/reports', label: 'Reports', Icon: ChartIcon },
   { to: '/users', label: 'Users', Icon: UsersIcon, adminOnly: true },
   { to: '/families', label: 'Families', Icon: HouseIcon, superAdminOnly: true },

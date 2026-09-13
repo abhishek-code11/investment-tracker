@@ -55,8 +55,11 @@ async function request(path, { method = 'GET', body, params, signal } = {}) {
     if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, value);
   });
 
+  // A file upload must go as multipart, and the browser has to set that header
+  // itself - it is the only one that knows the boundary.
+  const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
   const headers = { Accept: 'application/json' };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (body !== undefined && !isForm) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && method !== 'HEAD') {
     await ensureCsrf();
     headers['X-CSRFToken'] = readCookie('csrftoken') || '';
@@ -69,7 +72,7 @@ async function request(path, { method = 'GET', body, params, signal } = {}) {
       headers,
       credentials: 'include',
       signal,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || isForm ? body : JSON.stringify(body),
     });
   } catch (cause) {
     if (cause.name === 'AbortError') throw cause;

@@ -139,6 +139,14 @@ class Transaction(models.Model):
         ),
     )
     notes = models.CharField(max_length=255, blank=True)
+    external_ref = models.CharField(
+        max_length=64,
+        blank=True,
+        help_text=(
+            "The broker's own id for an imported trade, as 'BROKER:trade id'. What makes "
+            "re-importing the same tradebook a no-op instead of a doubled position."
+        ),
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
     )
@@ -148,6 +156,14 @@ class Transaction(models.Model):
         ordering = ["txn_date", "id"]
         indexes = [models.Index(fields=["investment", "txn_date"])]
         constraints = [
+            # The database, not the importer, is what guarantees a trade lands
+            # once: two people uploading the same file at the same moment still
+            # only get one row.
+            models.UniqueConstraint(
+                fields=["investment", "external_ref"],
+                condition=~models.Q(external_ref=""),
+                name="one_row_per_broker_trade",
+            ),
             models.CheckConstraint(condition=models.Q(quantity__gt=0), name="txn_quantity_positive"),
             models.CheckConstraint(
                 condition=models.Q(price_per_unit__gte=0), name="txn_price_non_negative"

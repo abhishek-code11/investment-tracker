@@ -15,7 +15,7 @@ from accounts.permissions import IsAdminRole
 from accounts.scoping import visible_users
 from config.params import date_param, int_param
 
-from . import churn, metrics, prices, reports, sip
+from . import brokers, churn, importing, ledger, metrics, prices, reports, sip
 from .models import (
     Category,
     Investment,
@@ -47,16 +47,9 @@ from .serializers import (
 ORDERABLE = {"name", "opened_on", "created_at", "status", "category"}
 
 
-def _ledger(investment):
-    """Transactions straight from the database, in ledger order.
-
-    `investment` arrives with its transactions prefetched, and that cache is a
-    snapshot from before this request wrote anything. Re-booking or deciding
-    status from it would use figures that are already out of date.
-    """
-    return list(
-        Transaction.objects.filter(investment=investment).order_by("txn_date", "id")
-    )
+#: Ledger reads and writes live in `ledger`, so the import posts trades through
+#: exactly the same code as these endpoints.
+_ledger = ledger.ledger_of
 
 
 def _transactions_payload(investment):
@@ -180,48 +173,10 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     def _sync_opened_on(self, investment):
-        """The position opens on its earliest purchase.
-
-        Recording a forgotten earlier buy has to move the start date back with
-        it, otherwise the holding period - and every return derived from it -
-        would be measured from the wrong day.
-        """
-        earliest = (
-            Transaction.objects.filter(investment=investment, kind=TransactionKind.BUY)
-            .order_by("txn_date", "id")
-            .values_list("txn_date", flat=True)
-            .first()
-        )
-        if earliest and earliest != investment.opened_on:
-            investment.opened_on = earliest
-            investment.save(update_fields=["opened_on", "updated_at"])
+        ledger.sync_opened_on(investment)
 
     def _sync_status(self, investment, closed_on=None):
-        """Keep status in step with the ledger.
-
-        A sale that empties the position closes it; a correction that puts
-        units back has to be able to reopen it again, otherwise fixing a typo
-        would leave a live holding marked as sold.
-        """
-        held = metrics.walk_ledger(_ledger(investment))["units_held"]
-
-        if held > 0:
-            if investment.status == Status.ACTIVE and investment.closed_on is None:
-                return
-            investment.status = Status.ACTIVE
-            investment.closed_on = None
-        else:
-            if investment.status == Status.ACTIVE:
-                investment.status = metrics.closing_status(investment.category)
-            last_sale = (
-                investment.transactions.filter(kind=TransactionKind.SELL)
-                .order_by("-txn_date", "-id")
-                .values_list("txn_date", flat=True)
-                .first()
-            )
-            investment.closed_on = closed_on or last_sale or investment.closed_on
-
-        investment.save(update_fields=["status", "closed_on", "updated_at"])
+        ledger.sync_status(investment, closed_on=closed_on)
 
     def _respond_with(self, investment):
         investment = self.get_queryset().get(pk=investment.pk)
@@ -241,18 +196,15 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        Transaction.objects.create(
-            investment=investment,
-            kind=TransactionKind.BUY,
+        ledger.record_buy(
+            investment,
             txn_date=data["txn_date"],
             quantity=data["quantity"],
             price_per_unit=data["price_per_unit"],
             charges=data["charges"],
-            amount=metrics.money(data["quantity"] * data["price_per_unit"] + data["charges"]),
             notes=data.get("notes", ""),
-            created_by=request.user,
+            user=request.user,
         )
-        self._sync_opened_on(investment)
         return self._respond_with(investment)
 
     @action(detail=True, methods=["post"])
@@ -273,30 +225,16 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        lot_id = data.get("lot") or None
-        booked = metrics.realise(
-            _ledger(investment),
-            data["quantity"],
-            data["price_per_unit"],
-            data["charges"],
-            lot_id=lot_id,
-        )
-        Transaction.objects.create(
-            investment=investment,
-            kind=TransactionKind.SELL,
+        ledger.record_sell(
+            investment,
             txn_date=data["txn_date"],
             quantity=data["quantity"],
             price_per_unit=data["price_per_unit"],
             charges=data["charges"],
-            amount=booked["amount"],
-            cost_basis=booked["cost_basis"],
-            realized_gain=booked["realized_gain"],
-            source_lot_id=lot_id,
+            lot_id=data.get("lot") or None,
             notes=data.get("notes", ""),
-            created_by=request.user,
+            user=request.user,
         )
-
-        self._sync_status(investment, closed_on=data["txn_date"])
         return self._respond_with(investment)
 
     @action(detail=True, methods=["post"])
@@ -674,6 +612,19 @@ class SecuritySearchView(APIView):
         return Response(SecuritySerializer(ordered[:limit], many=True).data)
 
 
+def _timeline_months(request):
+    """How far back the value-over-time chart reaches. Clamped, not trusted.
+
+    ponytail: the whole series is recomputed per request; cache it if the ten
+    year view starts costing more than a few hundred milliseconds.
+    """
+    try:
+        months = int(request.query_params.get("months", 12))
+    except (TypeError, ValueError):
+        return 12
+    return max(1, min(months, 120))
+
+
 class DashboardView(APIView):
     """Portfolio overview: the caller's own, one member's, or a whole family's."""
 
@@ -713,7 +664,7 @@ class DashboardView(APIView):
                 },
                 "totals": reports.portfolio(pairs),
                 "categories": reports.by_category(pairs),
-                "timeline": reports.value_timeline(investments),
+                "timeline": reports.value_timeline(investments, months=_timeline_months(request)),
                 "recent": reports.history(pairs, limit=8),
             }
         )
@@ -814,3 +765,102 @@ class HistoryReportView(APIView):
                 "closed": sorted(closed, key=lambda row: row["closed_on"] or date.min, reverse=True),
             }
         )
+
+
+class ImportView(APIView):
+    """Import a broker's own tradebook.
+
+    One endpoint does the preview and the commit, because two endpoints could
+    disagree: the same upload is read, detected, parsed and reconciled the same
+    way both times, and `confirm` is the only difference between showing what
+    would happen and doing it. Nothing is stored between the two calls, so there
+    is no half-finished import to clean up if the user walks away.
+    """
+
+    throttle_scope = "write"
+
+    #: A tradebook is a few hundred kilobytes; anything past this is not one.
+    MAX_BYTES = 5 * 1024 * 1024
+
+    def post(self, request):
+        upload = request.FILES.get("file")
+        if upload is None:
+            raise ValidationError({"file": ["Choose a tradebook file to import."]})
+        if upload.size > self.MAX_BYTES:
+            raise ValidationError({"file": ["That file is larger than 5 MB."]})
+
+        owner = self._owner(request)
+        try:
+            sheets = brokers.read(upload)
+        except brokers.ImportProblem as problem:
+            raise ValidationError({"file": [str(problem)]})
+
+        detection = brokers.detect(sheets, forced_broker=(request.data.get("broker") or "").upper())
+        payload = {"detection": self._detected(detection, sheets), "owner_id": owner.id}
+
+        # Not confident is not an error: the file is fine, we just will not
+        # guess whose it is. The client asks, and sends `broker` next time.
+        if not detection.is_confident:
+            return Response(payload)
+
+        trades, row_problems = brokers.parse(sheets, detection)
+        groups = importing.plan(
+            trades,
+            owner=owner,
+            visible=reports.loaded(reports.visible_investments(request.user)),
+        )
+        payload["preview"] = importing.summarise(groups, row_problems)
+
+        if str(request.data.get("confirm", "")).lower() in {"1", "true", "yes", "on"}:
+            payload["applied"] = importing.apply(
+                groups,
+                owner=owner,
+                user=request.user,
+                broker_label=detection.spec.broker_label,
+            )
+        return Response(payload)
+
+    def _owner(self, request):
+        """Whose portfolio the trades land in.
+
+        The caller's own, unless an admin nominates someone - and that name is
+        resolved through the same scoped roster as investment create, so a
+        family admin cannot import into another family.
+        """
+        owner_id = int_param(request.data, "owner")
+        if not owner_id or not request.user.is_admin:
+            return request.user
+        owner = visible_users(request.user).filter(pk=owner_id, is_active=True).first()
+        if owner is None:
+            raise ValidationError({"owner": ["Unknown or inactive user."]})
+        return owner
+
+    def _detected(self, detection, sheets):
+        """What was recognised, in the file's own words.
+
+        The columns are reported back by their real headings: the user is being
+        asked to confirm a reading of their file, and "symbol -> Scrip Code" is
+        the part worth checking.
+        """
+        headers = []
+        if detection.spec is not None or detection.columns:
+            row = sheets[detection.sheet].rows[detection.header_row]
+            headers = [str(cell or "").strip() for cell in row]
+
+        spec = detection.spec
+        return {
+            "broker": spec.broker if spec else None,
+            "broker_label": spec.broker_label if spec else None,
+            "report": spec.report if spec else None,
+            "report_label": spec.report_label if spec else None,
+            "confidence": round(detection.confidence, 2),
+            "needs_choice": not detection.is_confident,
+            "reason": detection.reason,
+            "sheet": sheets[detection.sheet].name if sheets else "",
+            "columns": {
+                name: headers[index] if index < len(headers) else ""
+                for name, index in sorted(detection.columns.items())
+            },
+            "unmatched_columns": list(detection.unmatched_headers),
+            "choices": brokers.choices(),
+        }

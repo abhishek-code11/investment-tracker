@@ -5,6 +5,7 @@ variables. Nothing secret is ever committed - see .env.example.
 """
 
 import os
+import sys
 from pathlib import Path
 
 import dj_database_url
@@ -163,6 +164,14 @@ REST_FRAMEWORK = {
     "EXCEPTION_HANDLER": "config.exceptions.api_exception_handler",
     "COERCE_DECIMAL_TO_STRING": True,
 }
+
+# A test run is not a network. The suite makes hundreds of writes in a few
+# seconds through one shared bucket, so whichever test ran after a thorough one
+# would fail on a 429 that says nothing about the code under test.
+if "test" in sys.argv:
+    REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {
+        scope: None for scope in REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"]
+    }
 
 # --- Cross origin: the React dev server must be able to send the session cookie ---
 CORS_ALLOWED_ORIGINS = env_list(

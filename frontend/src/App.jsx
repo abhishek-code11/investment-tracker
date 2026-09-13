@@ -16,6 +16,9 @@ const InvestmentDetailPage = lazy(() =>
 const InvestmentFormPage = lazy(() =>
   import('./features/investments/InvestmentFormPage').then((m) => ({ default: m.InvestmentFormPage })),
 );
+const ImportPage = lazy(() =>
+  import('./features/imports/ImportPage').then((m) => ({ default: m.ImportPage })),
+);
 const MarketRatesPage = lazy(() =>
   import('./features/investments/MarketRatesPage').then((m) => ({ default: m.MarketRatesPage })),
 );
@@ -104,6 +107,14 @@ export default function App() {
             element={
               <Suspense fallback={<Fallback />}>
                 <InvestmentFormPage mode="edit" />
+              </Suspense>
+            }
+          />
+          <Route
+            path="import"
+            element={
+              <Suspense fallback={<Fallback />}>
+                <ImportPage />
               </Suspense>
             }
           />

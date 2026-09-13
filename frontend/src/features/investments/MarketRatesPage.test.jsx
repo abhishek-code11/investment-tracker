@@ -117,6 +117,21 @@ describe('MarketRatesPage', () => {
     expect(screen.getByRole('button', { name: /no changes to save/i })).toBeDisabled();
   });
 
+  it('searches every market by its own name or a holding priced off it', async () => {
+    renderPage();
+    await screen.findByText('Gold');
+
+    const box = screen.getByLabelText(/search rates/i);
+    // A holding name, and a folded-away market - the search unfolds it.
+    await userEvent.type(box, 'infosys');
+    expect(screen.getByText('INFY.NS')).toBeInTheDocument();
+    expect(screen.queryByText('Gold')).not.toBeInTheDocument();
+
+    await userEvent.clear(box);
+    await userEvent.type(box, 'platinum');
+    expect(await screen.findByText('No matches')).toBeInTheDocument();
+  });
+
   it('says so when there is nothing to price yet', async () => {
     marketPrices.list.mockResolvedValue({ groups: [] });
     renderPage();

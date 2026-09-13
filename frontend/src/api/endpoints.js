@@ -41,6 +41,21 @@ export const securities = {
   search: (q, kind, options) => api.get('/securities/', { ...options, params: { q, kind } }),
 };
 
+/**
+ * Broker imports. One endpoint previews and commits, so what the preview
+ * promised and what the import did cannot drift apart.
+ */
+export const imports = {
+  upload: (file, { broker, owner, confirm } = {}) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (broker) form.append('broker', broker);
+    if (owner) form.append('owner', owner);
+    if (confirm) form.append('confirm', 'true');
+    return api.post('/imports/', form);
+  },
+};
+
 export const dashboard = {
   load: (params, options) => api.get('/dashboard/', { ...options, params }),
 };

@@ -4,3 +4,6 @@ django-cors-headers==4.7.0
 psycopg[binary]==3.2.9
 dj-database-url==2.3.0
 python-dotenv==1.1.1
+# Broker imports: reading .xlsx tradebooks. A hand-rolled reader would be zip +
+# XML + date serials, which is not a few lines.
+openpyxl==3.1.5

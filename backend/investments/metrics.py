@@ -9,6 +9,7 @@ it came from: `valuation_source` says whether a current value is a real price
 mark, a formula, or just the purchase cost standing in for one.
 """
 
+import math
 from datetime import date
 from decimal import Context, Decimal, ROUND_HALF_UP
 
@@ -94,9 +95,10 @@ MIN_ANNUALISE_DAYS = 90
 #: Bisection bounds for the internal rate of return. -99.9999% is "essentially
 #: everything went"; 100000% is past any real return. Both ends exist so that a
 #: bracket is found whenever one exists at all.
-IRR_LOW = Decimal("-0.999999")
-IRR_HIGH = Decimal("1000")
-IRR_TOLERANCE = Decimal("0.00000001")
+#: The solve itself runs in floats - see xirr() - so these are floats.
+IRR_LOW = -0.999999
+IRR_HIGH = 1000.0
+IRR_TOLERANCE = 1e-8
 IRR_ITERATIONS = 200
 
 
@@ -109,20 +111,28 @@ def annualised_pct(cost, value, days):
     """
     if days < MIN_ANNUALISE_DAYS or Decimal(cost) <= 0 or Decimal(value) <= 0:
         return None
-    growth = Decimal(value) / Decimal(cost)
-    years = Decimal(days) / DAYS_PER_YEAR
     try:
-        return _rate((growth ** (1 / years) - 1) * HUNDRED)
+        # In floats, like xirr: the answer is reported to two decimal places and
+        # Decimal's fractional power is the most expensive call in the module.
+        growth = float(value) / float(cost)
+        return _rate((growth ** (365.0 / days) - 1.0) * 100.0)
     except (ArithmeticError, ValueError):
         return None
 
 
-def _npv(rate, flows, start):
-    """What the dated flows are worth today, discounted at an annual rate."""
-    total = ZERO
-    for when, amount in flows:
-        years = Decimal((when - start).days) / DAYS_PER_YEAR
-        total += amount / (1 + rate) ** years
+def _npv(rate, series):
+    """What the flows are worth today, discounted at an annual rate.
+
+    `series` is (years_from_start, amount) in floats, prepared once by `xirr`.
+    """
+    total = 0.0
+    base = 1.0 + rate
+    for years, amount in series:
+        discount = base ** years
+        # A long series at the bottom of the bracket underflows the discount to
+        # zero; the present value there is unbounded, and inf keeps the sign
+        # test meaningful instead of raising.
+        total += amount / discount if discount else math.copysign(math.inf, amount)
     return total
 
 
@@ -136,7 +146,9 @@ def xirr(flows):
 
     Solved by bisection rather than Newton-Raphson: a few dozen more iterations
     for a method that cannot diverge or land on the wrong root of a series that
-    changes sign more than once.
+    changes sign more than once. The bisection runs in floats - the answer is
+    reported to two decimal places, and Decimal's fractional powers cost about
+    fifty times as much per iteration for precision nothing reads.
 
     None when there is no rate to find - fewer than two flows, all the money
     going the same way, or too short a period to annualise honestly.
@@ -151,22 +163,23 @@ def xirr(flows):
     if not (any(a < 0 for _, a in dated) and any(a > 0 for _, a in dated)):
         return None
 
+    series = [(float((when - start).days) / 365.0, float(amount)) for when, amount in dated]
     low, high = IRR_LOW, IRR_HIGH
-    at_low = _npv(low, dated, start)
-    if at_low * _npv(high, dated, start) > 0:
+    at_low = _npv(low, series)
+    if at_low * _npv(high, series) > 0:
         return None  # not bracketed: no sign change between the bounds
 
     middle = (low + high) / 2
     for _ in range(IRR_ITERATIONS):
         middle = (low + high) / 2
-        value = _npv(middle, dated, start)
+        value = _npv(middle, series)
         if abs(value) < IRR_TOLERANCE or (high - low) < IRR_TOLERANCE:
             break
         if value * at_low < 0:
             high = middle
         else:
             low, at_low = middle, value
-    return _rate(middle * HUNDRED)
+    return _rate(middle * 100.0)
 
 
 def transaction_flows(transactions, as_of):
@@ -532,10 +545,15 @@ def fixed_deposit_projection(detail, principal, on_date=None):
 # --- Position summary -----------------------------------------------------
 
 
-def summarise(investment, as_of=None):
+def summarise(investment, as_of=None, with_returns=True):
     """Every number the API reports for one investment.
 
     Expects `transactions` and `valuations` to be prefetched; it never queries.
+
+    `with_returns=False` leaves the three rates of return unsolved. Only for
+    callers that want the amounts alone - the value-over-time chart re-derives
+    every holding at twelve month ends and reads none of the rates, and solving
+    an XIRR it will throw away is the most expensive thing on that page.
     """
     as_of = as_of or date.today()
     # Filtering by date is what makes an as-of-then snapshot (the value-over-time
@@ -602,10 +620,11 @@ def summarise(investment, as_of=None):
 
     # What closing the position today would put in your pocket, which is the
     # flow that makes the series solvable for a rate.
-    flows = transaction_flows(transactions, as_of)
-    terminal = money(current_value + income_received)
-    if terminal > 0:
-        flows.append((as_of, terminal))
+    if with_returns:
+        flows = transaction_flows(transactions, as_of)
+        terminal = money(current_value + income_received)
+        if terminal > 0:
+            flows.append((as_of, terminal))
 
     return {
         "units_held": qty(units),
@@ -623,12 +642,16 @@ def summarise(investment, as_of=None):
         # The headline figure stays the simple one, so every existing caller
         # keeps its meaning; `returns` carries all three.
         "return_pct": _pct(total_gain, total_invested),
-        "returns": returns(
-            total_invested,
-            total_gain,
-            money(current_value + realized_gain + income_received),
-            held["days"],
-            flows,
+        "returns": (
+            returns(
+                total_invested,
+                total_gain,
+                money(current_value + realized_gain + income_received),
+                held["days"],
+                flows,
+            )
+            if with_returns
+            else None
         ),
         "unrealized_return_pct": _pct(unrealized_gain, invested_held),
         "valuation_source": source,

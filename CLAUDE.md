@@ -75,6 +75,21 @@ non-destructive edits work without a schema change.
     rows, each its own lot. Idempotent: an instalment already recorded for a date is never
     re-added. Each is priced at the NAV published on *its own* date.
   - `churn.py` — holding-period/tax-timing/concentration analysis.
+  - `ledger.py` — the only writer. `record_buy` / `record_sell` / `sync_opened_on` /
+    `sync_status`; the buy and sell endpoints and the broker import all post through it, so a
+    trade typed in and a trade imported book the same FIFO basis and leave the same status.
+  - `brokers.py` — reading a broker's own export. **Adapters are data, not classes**: a
+    `BrokerSpec` is column spellings, side words and date formats, so a third broker is a dict
+    entry and there is one parser to get right. Detection reads the workbook's headers, never
+    the filename; below `CONFIDENCE_THRESHOLD`, or with two specs inside `AMBIGUOUS_MARGIN`, it
+    returns no broker and the UI asks instead of guessing.
+  - `importing.py` — reconciliation, and the only place that decides anything about an import:
+    which holding a trade belongs to (ISIN first, ticker second), which trades are already on
+    file (`Transaction.external_ref`, so re-uploading the same tradebook is a no-op), and
+    whether the merged ledger holds together — simulated through `build_lots` before a row is
+    written. A sale whose purchase is not in the file is refused, never given an invented cost.
+    `POST /api/imports/` previews and commits with the same code; `confirm` is the only
+    difference, and nothing is staged in between.
 
 ### Authorisation is a queryset filter, not a per-view check
 
@@ -101,7 +116,8 @@ resolves through `InvestmentViewSet.get_queryset()`. Put new routes inside these
 than adding `if` checks. Two places that must go through them and are easy to miss:
 `UserReportView` (do not reach for `.objects.all()`) and the `owner_id` on investment create in
 `investments/serializers.py`, which resolves through `visible_users` so a family admin cannot
-create a holding for another family. `owner` is otherwise set from `request.user` and read-only.
+create a holding for another family. `ImportView` is the third: the owner it imports into comes
+from `visible_users`, and the holdings it reconciles against from `visible_investments`. `owner` is otherwise set from `request.user` and read-only.
 
 Role/family assignment is guarded in `accounts.serializers.check_assignment`: a family admin
 cannot mint a super admin, plant a user in another family, promote themselves, or move their own
@@ -127,6 +143,9 @@ Vite proxy makes the browser see one origin so cookies behave as they will in pr
   elevation, `--chart-1..5`) and a hand-built dark palette under `:root[data-theme='dark']`.
   **Style with tokens and existing class names, never literal colours** — that is what makes both
   themes work without touching a page. Inline `style` is for geometry only.
+- `features/imports/ImportPage.jsx` — upload → detect → preview → confirm. The file is posted
+  twice (once to preview, once with `confirm`) rather than staged server-side, so an abandoned
+  import leaves nothing behind. `api/client.js` sends a `FormData` body untouched.
 - `features/theme/` — Light/Dark/System. The *choice* is persisted in `localStorage` under
   `it-theme`; the *resolved* value ("system" read through `matchMedia`) is stamped on
   `<html data-theme>`. `index.html` runs the same resolution inline before first paint to avoid a
