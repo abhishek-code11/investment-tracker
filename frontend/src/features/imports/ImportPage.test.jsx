@@ -49,6 +49,8 @@ const PREVIEW = {
       first_date: '2024-02-05',
       last_date: '2024-03-05',
       problem: '',
+      isin: 'INE009A01021',
+      splits: [{ txn_date: '2024-03-01', ratio: '10.000000' }],
     },
     {
       key: 'INE467B01029',
@@ -66,6 +68,8 @@ const PREVIEW = {
       first_date: null,
       last_date: null,
       problem: 'This file sells 5 units of TCS that were never bought in it.',
+      isin: 'INE467B01029',
+      splits: [],
     },
   ],
   row_problems: [
@@ -79,6 +83,7 @@ const PREVIEW = {
     duplicates: 0,
     skipped_rows: 1,
     blocked: 1,
+    splits: 1,
     invested: '23000.00',
   },
 };
@@ -124,6 +129,43 @@ describe('ImportPage', () => {
     expect(shown(/never bought in it/).length).toBeGreaterThan(0);
     // ...and a row the parser refused is in the same list, not hidden elsewhere.
     expect(shown(/not an equity trade/).length).toBeGreaterThan(0);
+  });
+
+  it('shows a split as a split rather than a sale', async () => {
+    await upload();
+    await screen.findByText('tradebook.csv');
+
+    // A broker writes a split as a sale of the whole holding and a repurchase.
+    // Saying so is what stops it reading as a disposal that never happened.
+    expect(shown(/1:10 split/).length).toBeGreaterThan(0);
+    expect(shown(/recorded as a split, not a sale/).length).toBeGreaterThan(0);
+    expect(shown(/1 stock split was recognised/).length).toBeGreaterThan(0);
+  });
+
+  it('sends an opening purchase for a blocked instrument and re-reads the preview', async () => {
+    await upload();
+    await screen.findByText('tradebook.csv');
+    expect(imports.upload).toHaveBeenCalledTimes(1);
+
+    // The blocked instrument is the only one offered the form.
+    const dates = screen.getAllByLabelText(/bought on/i);
+    await userEvent.type(dates[0], '2023-01-10');
+    await userEvent.type(screen.getAllByLabelText(/units/i)[0], '5');
+    await userEvent.type(screen.getAllByLabelText(/cost per unit/i)[0], '400');
+    await userEvent.click(screen.getAllByRole('button', { name: /record opening purchase/i })[0]);
+
+    expect(imports.upload).toHaveBeenCalledTimes(2);
+    expect(imports.upload.mock.calls[1][1].openings).toEqual([
+      {
+        symbol: 'TCS',
+        isin: 'INE467B01029',
+        txn_date: '2023-01-10',
+        quantity: '5',
+        price_per_unit: '400',
+      },
+    ]);
+    // It is a preview, not an import: nothing is committed by answering.
+    expect(imports.upload.mock.calls[1][1]).not.toMatchObject({ confirm: true });
   });
 
   it('imports only when the button is pressed, and says what it did', async () => {

@@ -1,5 +1,6 @@
 from datetime import date
 from decimal import Decimal
+import json
 import logging
 
 from django.db import transaction as db_transaction
@@ -39,6 +40,7 @@ from .serializers import (
     InvestmentDetailSerializer,
     InvestmentSerializer,
     InvestmentUpdateSerializer,
+    OpeningPositionSerializer,
     SecuritySerializer,
     SellSerializer,
     TransactionSerializer,
@@ -926,6 +928,10 @@ class ImportView(APIView):
     #: Enough for a few years exported a quarter at a time.
     MAX_FILES = 12
 
+    #: One per blocked instrument, and a preview that lists more than this is
+    #: not a file anybody is about to reconcile by hand.
+    MAX_OPENINGS = 200
+
     def post(self, request):
         uploads = request.FILES.getlist("file")
         if not uploads:
@@ -974,12 +980,41 @@ class ImportView(APIView):
             trades,
             owner=owner,
             visible=reports.loaded(reports.visible_investments(request.user)),
+            openings=self._openings(request),
         )
         payload["preview"] = importing.summarise(groups, row_problems)
 
         if str(request.data.get("confirm", "")).lower() in {"1", "true", "yes", "on"}:
             payload["applied"] = importing.apply(groups, owner=owner, user=request.user)
         return Response(payload)
+
+    def _openings(self, request):
+        """Opening positions the user has supplied for holdings the file cannot explain.
+
+        Shares from a demerger or a merger reach a demat account without a trade,
+        and a tradebook going back far enough may simply not exist any more. The
+        cost of those units is a fact only the holder has; we take it from them
+        and refuse to derive it, because a derived cost is a derived capital
+        gain in a real tax year.
+        """
+        raw = request.data.get("openings")
+        if not raw:
+            return []
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError as exc:
+                raise ValidationError({"openings": ["That is not a readable list."]}) from exc
+        if not isinstance(raw, list):
+            raise ValidationError({"openings": ["Expected a list of opening purchases."]})
+        if len(raw) > self.MAX_OPENINGS:
+            raise ValidationError(
+                {"openings": [f"That is more than {self.MAX_OPENINGS} opening purchases."]}
+            )
+
+        serializer = OpeningPositionSerializer(data=raw, many=True)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
 
     def _owner(self, request):
         """Whose portfolio the trades land in.

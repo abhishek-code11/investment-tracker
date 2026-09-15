@@ -25,7 +25,7 @@ from decimal import Decimal
 
 from django.db import transaction as db_transaction
 
-from . import ledger, metrics
+from . import brokers, ledger, metrics
 from .models import (
     Category,
     Investment,
@@ -136,12 +136,19 @@ def _existing_by_key(investments):
     return by_isin, by_symbol
 
 
-def plan(trades, *, owner, visible):
+def plan(trades, *, owner, visible, openings=()):
     """What importing these trades would do, without doing any of it.
 
     `visible` is the queryset the caller is allowed to see - the scoping helper
     decides that, not this function.
+
+    `openings` are purchases the user has supplied for holdings whose cost this
+    file cannot explain - shares from a demerger or a merger, which no tradebook
+    records, or a position older than the earliest export they still have. They
+    are ordinary purchases and go in as ordinary purchases: stated by the person
+    who knows, never derived by us.
     """
+    trades = list(trades) + _opening_trades(openings)
     holdings = list(
         visible.filter(owner=owner, category=Category.STOCK).select_related("stock_detail")
     )
@@ -179,6 +186,27 @@ def plan(trades, *, owner, visible):
 
     groups.sort(key=lambda item: (bool(item.problem), item.symbol))
     return groups
+
+
+def _opening_trades(openings):
+    """The user's stated opening positions, as ordinary purchases."""
+    return [
+        brokers.NormalizedTransaction(
+            row=0,
+            kind=TransactionKind.BUY,
+            txn_date=opening["txn_date"],
+            symbol=(opening.get("symbol") or "").upper(),
+            quantity=opening["quantity"],
+            price_per_unit=opening["price_per_unit"],
+            isin=(opening.get("isin") or "").upper(),
+            source="opening position",
+            # Deterministic, so committing twice cannot post it twice.
+            external_ref=(
+                f"OPENING:{opening.get('isin') or opening.get('symbol')}:{opening['txn_date']}"
+            ),
+        )
+        for opening in openings
+    ]
 
 
 def _fill_missing_isins(trades):
@@ -281,6 +309,11 @@ def _detect_splits(group, rows):
     if not collapsed:
         return rows
     return [trade for trade in rows if id(trade) not in collapsed]
+
+
+def _ratio_text(ratio):
+    """A split ratio as a person writes it: 10, or 0.5 - never 1E+1."""
+    return f"{ratio.normalize():f}"
 
 
 def _split_on_file(group, txn_date, ratio):
@@ -389,8 +422,10 @@ def _check_ledger(group):
     if state["oversold"] > 0:
         group.problem = (
             f"This file sells {metrics.units_text(state['oversold'])} units of {group.symbol} "
-            "that were never bought in it. Import the earlier tradebook first, or record the "
-            "opening purchase by hand."
+            "that were never bought in it. Either the purchase is in an earlier tradebook - "
+            "upload them together - or these units came from a demerger, a merger or a transfer "
+            "in, which no tradebook records. Give the opening purchase below and this imports "
+            "with the rest."
         )
 
 
@@ -473,7 +508,8 @@ def apply(groups, *, owner, user):
                     investment,
                     txn_date=item["txn_date"],
                     ratio=item["ratio"],
-                    notes=f"1:{metrics.qty(item['ratio']).normalize()} split, from the tradebook",
+                    # normalize() alone renders 10 as "1E+1".
+                    notes=f"1:{_ratio_text(item['ratio'])} split, from the tradebook",
                     user=user,
                     external_ref=f"SPLIT:{item['txn_date']}:{item['ratio']}",
                 )

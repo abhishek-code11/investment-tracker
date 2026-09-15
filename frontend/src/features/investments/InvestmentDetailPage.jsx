@@ -378,27 +378,44 @@ export function InvestmentDetailPage() {
         <div>
           {[...investment.transactions].reverse().map((txn) => {
             const unsold = Number(txn.units_remaining ?? 0);
+            // A split moves no money. Showing it as a quantity at a price would
+            // read as a trade, which is exactly what it is not.
+            const isSplit = txn.kind === 'SPLIT';
             return (
               <div className="timeline-item" key={txn.id}>
                 <span
                   className="timeline-marker"
                   style={{
-                    background: txn.kind === 'BUY' ? 'var(--accent-soft)' : 'var(--positive-soft)',
-                    color: txn.kind === 'BUY' ? 'var(--accent-text)' : 'var(--positive)',
+                    background: isSplit
+                      ? 'var(--surface-sunken)'
+                      : txn.kind === 'BUY'
+                        ? 'var(--accent-soft)'
+                        : 'var(--positive-soft)',
+                    color: isSplit
+                      ? 'var(--text-muted)'
+                      : txn.kind === 'BUY'
+                        ? 'var(--accent-text)'
+                        : 'var(--positive)',
                   }}
                   aria-hidden="true"
                 >
-                  {txn.kind === 'BUY' ? 'IN' : 'OUT'}
+                  {isSplit ? '1:N' : txn.kind === 'BUY' ? 'IN' : 'OUT'}
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="row-between">
-                    <span style={{ fontWeight: 555 }}>{txn.kind_display}</span>
-                    <span className="num" style={{ fontWeight: 560 }}>{currency(txn.amount)}</span>
+                    <span style={{ fontWeight: 555 }}>
+                      {isSplit ? `Split 1:${Number(txn.ratio)}` : txn.kind_display}
+                    </span>
+                    {!isSplit && (
+                      <span className="num" style={{ fontWeight: 560 }}>{currency(txn.amount)}</span>
+                    )}
                   </div>
                   <div className="faint">
-                    {formatDate(txn.txn_date)} · {formatQuantity(txn.quantity)} @{' '}
-                    {currency(txn.price_per_unit, { paise: true })}
-                    {Number(txn.charges) > 0 && ` · charges ${currency(txn.charges)}`}
+                    {formatDate(txn.txn_date)}
+                    {isSplit
+                      ? ` · every unit held became ${Number(txn.ratio)}, at a ${Number(txn.ratio)}th of the cost`
+                      : ` · ${formatQuantity(txn.quantity)} @ ${currency(txn.price_per_unit, { paise: true })}`}
+                    {!isSplit && Number(txn.charges) > 0 && ` · charges ${currency(txn.charges)}`}
                   </div>
                   {txn.kind === 'BUY' && (
                     <div className="faint">

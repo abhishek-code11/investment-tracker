@@ -48,7 +48,7 @@ export const securities = {
  * promised and what the import did cannot drift apart.
  */
 export const imports = {
-  upload: (files, { broker, owner, confirm } = {}) => {
+  upload: (files, { broker, owner, confirm, openings } = {}) => {
     const form = new FormData();
     // One field name, repeated: several tradebooks reconcile as one batch, so
     // a sale in one file can find the shares another file bought.
@@ -56,6 +56,11 @@ export const imports = {
     if (broker) form.append('broker', broker);
     if (owner) form.append('owner', owner);
     if (confirm) form.append('confirm', 'true');
+    // Opening purchases for holdings the file cannot account for - demerged or
+    // merged shares, or a position older than the earliest export. Sent with
+    // the file rather than saved first, so an abandoned import still leaves
+    // nothing behind.
+    if (openings && openings.length) form.append('openings', JSON.stringify(openings));
     return api.post('/imports/', form);
   },
 };

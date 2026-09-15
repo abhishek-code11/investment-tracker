@@ -78,13 +78,17 @@ export function ImportPage() {
   const [applied, setApplied] = useState(null);
   const [error, setError] = useState(null);
   const [pending, setPending] = useState('');
+  // Opening purchases the user has supplied for instruments the file cannot
+  // account for. Held here, not on the server, so an abandoned import leaves
+  // nothing behind - the same reason the file itself is posted twice.
+  const [openings, setOpenings] = useState([]);
 
   const send = async (chosen, options = {}) => {
     if (!chosen || !chosen.length) return;
     setError(null);
     setPending(options.confirm ? 'commit' : 'preview');
     try {
-      const response = await importsApi.upload(chosen, { broker, owner, ...options });
+      const response = await importsApi.upload(chosen, { broker, owner, openings, ...options });
       setResult(response);
       if (options.confirm) setApplied(response.applied);
     } catch (caught) {
@@ -101,7 +105,15 @@ export function ImportPage() {
     setApplied(null);
     setResult(null);
     setBroker('');
-    send(chosen, { broker: '' });
+    setOpenings([]);
+    send(chosen, { broker: '', openings: [] });
+  };
+
+  /** Record what the holder says these units cost, and read the preview again. */
+  const addOpening = (opening) => {
+    const next = [...openings, opening];
+    setOpenings(next);
+    send(files, { openings: next });
   };
 
   const chooseOwner = (next) => {
@@ -118,6 +130,7 @@ export function ImportPage() {
     setApplied(null);
     setError(null);
     setBroker('');
+    setOpenings([]);
     if (inputRef.current) inputRef.current.value = '';
   };
 
@@ -256,9 +269,22 @@ export function ImportPage() {
                 left out — each says why below.
               </p>
             )}
+            {totals.splits > 0 && (
+              <p className="faint" style={{ marginTop: 6 }}>
+                {totals.splits} stock {totals.splits === 1 ? 'split was' : 'splits were'} recognised
+                and recorded as {totals.splits === 1 ? 'a split' : 'splits'} — your broker writes
+                one as a sale of the whole holding and a repurchase, which would report a disposal
+                that never happened.
+              </p>
+            )}
           </Card>
 
-          <PreviewTable preview={preview} applied={applied} />
+          <PreviewTable
+            preview={preview}
+            applied={applied}
+            onAddOpening={applied ? null : addOpening}
+            busy={pending === 'preview'}
+          />
 
           {applied ? (
             <Alert tone="success">
@@ -298,7 +324,7 @@ export function ImportPage() {
  * the investments list already uses. A tradebook is checked on a phone more
  * often than not, and a seven-column table is unreadable there.
  */
-function PreviewTable({ preview, applied }) {
+function PreviewTable({ preview, applied, onAddOpening, busy }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('');
   const [source, setSource] = useState('');
@@ -323,6 +349,8 @@ function PreviewTable({ preview, applied }) {
       into: group.investment_name,
       problem: group.problem,
       note: group.note,
+      splits: group.splits || [],
+      isin: group.isin,
     })),
     ...preview.row_problems.map((problem, position) => ({
       id: `row-${problem.row}-${position}`,
@@ -336,6 +364,8 @@ function PreviewTable({ preview, applied }) {
       sources: problem.file ? [problem.file] : [],
       duplicates: 0,
       problem: problem.reason,
+      splits: [],
+      isin: '',
     })),
   ];
 
@@ -446,7 +476,13 @@ function PreviewTable({ preview, applied }) {
         <>
           <div className="rows rows-mobile">
             {shown.map((entry) => (
-              <EntryCard key={entry.id} entry={entry} showSource={sources.length > 1} />
+              <EntryCard
+                  key={entry.id}
+                  entry={entry}
+                  showSource={sources.length > 1}
+                  onAddOpening={onAddOpening}
+                  busy={busy}
+                />
             ))}
           </div>
 
@@ -466,7 +502,13 @@ function PreviewTable({ preview, applied }) {
               </thead>
               <tbody>
                 {shown.map((entry) => (
-                  <EntryRow key={entry.id} entry={entry} showSource={sources.length > 1} />
+                  <EntryRow
+                    key={entry.id}
+                    entry={entry}
+                    showSource={sources.length > 1}
+                    onAddOpening={onAddOpening}
+                    busy={busy}
+                  />
                 ))}
               </tbody>
             </table>
@@ -490,7 +532,7 @@ const periodOf = (entry) =>
     : '—';
 
 /** One line of the file on a phone. */
-function EntryCard({ entry, showSource }) {
+function EntryCard({ entry, showSource, onAddOpening, busy }) {
   const action = ACTION_LABELS[entry.action] || ACTION_LABELS.ADD;
   return (
     <div className="row-card is-static">
@@ -508,8 +550,19 @@ function EntryCard({ entry, showSource }) {
       {entry.note && !entry.problem && (
         <div className="row-card-bottom faint">{entry.note}</div>
       )}
+      {entry.splits.map((split) => (
+        <div className="row-card-bottom faint" key={split.txn_date}>
+          1:{Number(split.ratio)} split on {formatDate(split.txn_date)} — recorded as a split, not
+          a sale.
+        </div>
+      ))}
       {entry.problem ? (
-        <div className="row-card-bottom tone-negative">{entry.problem}</div>
+        <>
+          <div className="row-card-bottom tone-negative">{entry.problem}</div>
+          {onAddOpening && entry.action === 'SKIP' && (
+            <OpeningForm entry={entry} onAdd={onAddOpening} busy={busy} />
+          )}
+        </>
       ) : (
         <div className="row-card-bottom">
           <span className="faint">
@@ -529,7 +582,75 @@ function EntryCard({ entry, showSource }) {
 }
 
 /** The same line where there is room for columns. */
-function EntryRow({ entry, showSource }) {
+/**
+ * What the holder says these units cost.
+ *
+ * Shown on an instrument the file sells but never buys. Demerged and merged
+ * shares reach a demat account with no trade behind them, and the apportioned
+ * cost comes from the company's own scheme of arrangement - so it is asked for
+ * rather than derived. A derived cost is a derived capital gain.
+ */
+function OpeningForm({ entry, onAdd, busy }) {
+  const [txnDate, setTxnDate] = useState('');
+  const [units, setUnits] = useState('');
+  const [price, setPrice] = useState('');
+
+  const ready = txnDate && Number(units) > 0 && price !== '';
+
+  return (
+    <form
+      className="opening-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready) return;
+        onAdd({
+          symbol: entry.symbol,
+          isin: entry.isin || '',
+          txn_date: txnDate,
+          quantity: units,
+          price_per_unit: price,
+        });
+      }}
+    >
+      <div className="opening-fields">
+        <label>
+          <span className="faint">Bought on</span>
+          <input
+            type="date"
+            value={txnDate}
+            max={new Date().toISOString().slice(0, 10)}
+            onChange={(event) => setTxnDate(event.target.value)}
+          />
+        </label>
+        <label>
+          <span className="faint">Units</span>
+          <input
+            type="number"
+            min="0"
+            step="any"
+            value={units}
+            onChange={(event) => setUnits(event.target.value)}
+          />
+        </label>
+        <label>
+          <span className="faint">Cost per unit</span>
+          <input
+            type="number"
+            min="0"
+            step="any"
+            value={price}
+            onChange={(event) => setPrice(event.target.value)}
+          />
+        </label>
+      </div>
+      <Button type="submit" variant="secondary" disabled={!ready} loading={busy}>
+        Record opening purchase
+      </Button>
+    </form>
+  );
+}
+
+function EntryRow({ entry, showSource, onAddOpening, busy }) {
   const action = ACTION_LABELS[entry.action] || ACTION_LABELS.ADD;
   return (
     <tr>
@@ -548,6 +669,15 @@ function EntryRow({ entry, showSource }) {
           <div className="faint" style={{ marginTop: 4, maxWidth: '44ch' }}>
             {entry.note}
           </div>
+        )}
+        {entry.splits.map((split) => (
+          <div className="faint" style={{ marginTop: 4 }} key={split.txn_date}>
+            1:{Number(split.ratio)} split on {formatDate(split.txn_date)} — recorded as a split,
+            not a sale.
+          </div>
+        ))}
+        {onAddOpening && entry.action === 'SKIP' && (
+          <OpeningForm entry={entry} onAdd={onAddOpening} busy={busy} />
         )}
       </td>
       <td>

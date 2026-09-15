@@ -7,6 +7,7 @@ than given an invented cost.
 """
 
 import io
+import json
 from decimal import Decimal
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -14,7 +15,7 @@ from django.urls import reverse
 from rest_framework import status
 
 from accounts.models import Family, Role, User
-from investments import brokers, importing
+from investments import brokers, importing, metrics
 from investments.models import Category, Investment, Transaction, TransactionKind
 
 from .test_api import BaseAPITestCase, PASSWORD
@@ -348,13 +349,40 @@ class CommitTests(BaseAPITestCase):
         self.assertEqual(body["applied"]["trades_added"], 1)
         self.assertEqual([item.stock_detail.symbol for item in Investment.objects.all()], ["INFY"])
 
-    def test_one_trade_number_on_two_different_trades_is_two_trades(self):
+    def test_one_trade_number_across_two_scrips_is_two_trades(self):
         """A real Upstox export reuses the trade number.
 
-        A stock split comes back as a sell of the old shares and a buy of the
-        new ones, both carrying the number of the original purchase; bonus rows
-        are all numbered "BONUS", across every scrip. Keying on the number alone
-        drops the second row of each pair.
+        Bonus rows are all numbered "BONUS", across every scrip, so keying on
+        the number alone drops every bonus issue but the first.
+        """
+        # No ISIN column, so these are two scrips rather than one - the fixture
+        # carries a single hard-coded ISIN on every row.
+        keep = [column for column in UPSTOX_HEADERS if column != "ISIN"]
+        rows = [keep]
+        for trade in (
+            upstox_trade(symbol="TCS", qty=5, price="0", trade_num="BONUS"),
+            upstox_trade(symbol="INFY", qty=7, price="0", trade_num="BONUS"),
+        ):
+            rows.append(
+                [value for index, value in enumerate(trade) if UPSTOX_HEADERS[index] != "ISIN"]
+            )
+        body = self.commit(xlsx_upload(rows))
+
+        self.assertEqual(body["applied"]["trades_added"], 2)
+        self.assertEqual(body["applied"]["holdings_created"], 2)
+        # A bonus issue is a nil-cost lot, which is exactly what it is worth.
+        self.assertEqual(
+            sorted(t.amount for t in Transaction.objects.all()), [Decimal("0"), Decimal("0")]
+        )
+        # ...and it is still idempotent.
+        self.assertEqual(self.commit(xlsx_upload(rows))["applied"]["trades_added"], 0)
+
+    def test_a_split_posted_as_a_sell_and_rebuy_becomes_one_split(self):
+        """The three rows a 1:10 split is written as are one purchase and a split.
+
+        Booked literally they are a disposal of the whole position: fictitious
+        gains against whichever lots FIFO reaches, and a holding period that
+        restarts on the split date.
         """
         rows = [UPSTOX_HEADERS]
         rows.append(upstox_trade(qty=84, price="239.90", when="05-02-2026", trade_num="600655282"))
@@ -364,10 +392,32 @@ class CommitTests(BaseAPITestCase):
         rows.append(upstox_trade(qty=840, price="23.99", when="27-02-2026", trade_num="600655282"))
         body = self.commit(xlsx_upload(rows))
 
-        self.assertEqual(body["applied"]["trades_added"], 3)
-        self.assertEqual(Investment.objects.get().transactions.count(), 3)
+        self.assertEqual(body["applied"]["trades_added"], 1)
+        self.assertEqual(body["applied"]["splits_added"], 1)
+
+        investment = Investment.objects.get()
+        kinds = sorted(t.kind for t in investment.transactions.all())
+        self.assertEqual(kinds, ["BUY", "SPLIT"])
+
+        split = investment.transactions.get(kind="SPLIT")
+        self.assertEqual(split.ratio, Decimal("10.000000"))
+        self.assertEqual(split.amount, Decimal("0"))
+
+        # 840 units, the money that was actually paid, and nothing disposed of.
+        state = metrics.walk_ledger(list(investment.transactions.all()))
+        self.assertEqual(state["units_held"], Decimal("840"))
+        self.assertEqual(state["cost_basis_held"], Decimal("20151.60"))
+        self.assertEqual(state["total_proceeds"], Decimal("0"))
+        self.assertEqual(state["realized_gain"], Decimal("0"))
+
+        # The units are still held from the day they were bought, not the split.
+        lots = metrics.build_lots(list(investment.transactions.all()))["lots"]
+        self.assertEqual([lot["txn"].txn_date.isoformat() for lot in lots], ["2026-02-05"])
+
         # ...and it is still idempotent.
-        self.assertEqual(self.commit(xlsx_upload(rows))["applied"]["trades_added"], 0)
+        again = self.commit(xlsx_upload(rows))["applied"]
+        self.assertEqual((again["trades_added"], again["splits_added"]), (0, 0))
+        self.assertEqual(investment.transactions.count(), 2)
 
     def test_two_partial_fills_at_one_price_are_two_trades(self):
         # A real Upstox export leaves Trade Num blank on some rows; two fills of
@@ -775,3 +825,112 @@ class InstrumentIdentityTests(BaseAPITestCase):
         self.assertEqual(again.json()["applied"]["trades_added"], 0)
         self.assertEqual(again.json()["preview"]["totals"]["duplicates"], 1)
         self.assertEqual(Investment.objects.count(), 1)
+
+
+class CorporateActionTests(BaseAPITestCase):
+    """Splits, bonus issues, and units a tradebook cannot account for."""
+
+    def commit(self, upload, **extra):
+        self.login(self.alice)
+        response = self.client.post(
+            reverse("imports"), {"file": upload, "confirm": "true", **extra}, format="multipart"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        return response.json()
+
+    def preview(self, upload, **extra):
+        self.login(self.alice)
+        response = self.client.post(
+            reverse("imports"), {"file": upload, **extra}, format="multipart"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        return response.json()["preview"]
+
+    def test_a_sale_after_a_split_draws_on_the_multiplied_units(self):
+        # Buy 10, split 1:10, sell 50 of the 100. The cost of those 50 is the
+        # post-split cost - a tenth of what each share originally cost.
+        rows = [ZERODHA_HEADERS]
+        rows.append(zerodha_trade(when="2024-01-05", qty=10, price="1000", trade_id="1"))
+        rows.append(zerodha_trade(when="2024-06-05", qty=10, price="1000", side="sell", trade_id="2"))
+        rows.append(zerodha_trade(when="2024-06-05", qty=100, price="100", trade_id="3"))
+        rows.append(zerodha_trade(when="2024-09-05", qty=50, price="250", side="sell", trade_id="4"))
+        body = self.commit(csv_upload(rows))
+
+        self.assertEqual(body["applied"]["splits_added"], 1)
+        investment = Investment.objects.get()
+        sale = investment.transactions.get(kind="SELL")
+        # 50 units at a post-split cost of 100 each.
+        self.assertEqual(sale.cost_basis, Decimal("5000.00"))
+        self.assertEqual(sale.realized_gain, Decimal("7500.00"))
+        # The units that left were held from January, not from the split.
+        lots = metrics.build_lots(list(investment.transactions.all()))["lots"]
+        self.assertEqual(lots[0]["txn"].txn_date.isoformat(), "2024-01-05")
+
+    def test_a_bonus_issue_is_a_nil_cost_lot(self):
+        # Bonus shares cost nothing to acquire, so a zero-priced buy is exactly
+        # right - and must not be mistaken for a split.
+        rows = [ZERODHA_HEADERS]
+        rows.append(zerodha_trade(when="2024-01-05", qty=10, price="1000", trade_id="1"))
+        rows.append(zerodha_trade(when="2024-06-05", qty=10, price="0", trade_id="BONUS"))
+        body = self.commit(csv_upload(rows))
+
+        self.assertEqual(body["applied"]["trades_added"], 2)
+        self.assertEqual(body["applied"]["splits_added"], 0)
+        state = metrics.walk_ledger(list(Investment.objects.get().transactions.all()))
+        self.assertEqual(state["units_held"], Decimal("20"))
+        self.assertEqual(state["cost_basis_held"], Decimal("10000.00"))
+
+    def test_an_ordinary_round_trip_is_not_read_as_a_split(self):
+        # Sold the lot and bought the same number back the same day: same units,
+        # so nothing was split.
+        rows = [ZERODHA_HEADERS]
+        rows.append(zerodha_trade(when="2024-01-05", qty=10, price="1000", trade_id="1"))
+        rows.append(zerodha_trade(when="2024-06-05", qty=10, price="1200", side="sell", trade_id="2"))
+        rows.append(zerodha_trade(when="2024-06-05", qty=10, price="1200", trade_id="3"))
+        body = self.commit(csv_upload(rows))
+        self.assertEqual(body["applied"]["splits_added"], 0)
+        self.assertEqual(body["applied"]["trades_added"], 3)
+
+    def test_a_demerged_holding_is_refused_until_its_cost_is_given(self):
+        # Shares from a demerger arrive with no trade behind them, so the file
+        # sells something it never bought.
+        upload = csv_upload(
+            zerodha_rows(
+                [zerodha_trade(symbol="TATAMOTORS", isin="INE155A01022", side="sell", qty=20, trade_id="1")]
+            )
+        )
+        preview = self.preview(upload)
+        self.assertEqual(preview["totals"]["blocked"], 1)
+        self.assertIn("demerger", preview["groups"][0]["problem"])
+
+    def test_an_opening_purchase_unblocks_it_and_books_the_stated_cost(self):
+        rows = zerodha_rows(
+            [zerodha_trade(symbol="TATAMOTORS", isin="INE155A01022", side="sell", qty=20,
+                           price="900", when="2024-06-05", trade_id="1")]
+        )
+        openings = json.dumps(
+            [{"isin": "INE155A01022", "symbol": "TATAMOTORS",
+              "txn_date": "2023-01-10", "quantity": "20", "price_per_unit": "400"}]
+        )
+        preview = self.preview(csv_upload(rows), openings=openings)
+        self.assertEqual(preview["totals"]["blocked"], 0)
+
+        body = self.commit(csv_upload(rows), openings=openings)
+        investment = Investment.objects.get()
+        sale = investment.transactions.get(kind="SELL")
+        self.assertEqual(sale.cost_basis, Decimal("8000.00"))
+        self.assertEqual(sale.realized_gain, Decimal("10000.00"))
+        # The stated purchase is the position's opening date.
+        self.assertEqual(investment.opened_on.isoformat(), "2023-01-10")
+
+    def test_an_opening_purchase_is_validated_not_trusted(self):
+        rows = zerodha_rows([zerodha_trade(side="sell", qty=20, trade_id="1")])
+        self.login(self.alice)
+        response = self.client.post(
+            reverse("imports"),
+            {"file": csv_upload(rows),
+             "openings": json.dumps([{"symbol": "INFY", "txn_date": "2023-01-10",
+                                      "quantity": "0", "price_per_unit": "400"}])},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)

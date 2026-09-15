@@ -131,6 +131,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             "price_per_unit",
             "charges",
             "amount",
+            "ratio",
             "cost_basis",
             "realized_gain",
             "source_lot",
@@ -178,6 +179,35 @@ class TradeSerializer(serializers.Serializer):
         if value > date.today():
             raise serializers.ValidationError("Transaction date cannot be in the future.")
         return value
+
+
+class OpeningPositionSerializer(serializers.Serializer):
+    """A purchase the user supplies for units a tradebook cannot account for.
+
+    Demerged and merged shares arrive in a demat account with no trade behind
+    them, and the apportioned cost comes from the company's own scheme of
+    arrangement - a number no price feed carries. So it is asked for, never
+    derived: an invented cost is an invented capital gain, in the year it is
+    wrong in.
+    """
+
+    symbol = serializers.CharField(max_length=32, allow_blank=True, required=False)
+    isin = serializers.CharField(max_length=12, allow_blank=True, required=False)
+    txn_date = serializers.DateField()
+    quantity = serializers.DecimalField(max_digits=18, decimal_places=6, min_value=Decimal("0.000001"))
+    price_per_unit = serializers.DecimalField(max_digits=18, decimal_places=6, min_value=ZERO)
+
+    def validate_txn_date(self, value):
+        if value > date.today():
+            raise serializers.ValidationError("An opening purchase cannot be in the future.")
+        return value
+
+    def validate(self, attrs):
+        if not (attrs.get("symbol") or attrs.get("isin")):
+            raise serializers.ValidationError(
+                {"symbol": ["Say which holding this opening purchase belongs to."]}
+            )
+        return attrs
 
 
 class BuySerializer(TradeSerializer):
