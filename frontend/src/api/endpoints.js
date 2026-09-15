@@ -14,6 +14,8 @@ export const investments = {
   create: (payload) => api.post('/investments/', payload),
   update: (id, payload) => api.patch(`/investments/${id}/`, payload),
   remove: (id) => api.delete(`/investments/${id}/`),
+  // Chosen holdings, or every one in scope. The server decides whose.
+  erase: (payload) => api.post('/investments/delete/', payload),
   buy: (id, payload) => api.post(`/investments/${id}/buy/`, payload),
   sell: (id, payload) => api.post(`/investments/${id}/sell/`, payload),
   close: (id, payload) => api.post(`/investments/${id}/close/`, payload),
@@ -46,14 +48,25 @@ export const securities = {
  * promised and what the import did cannot drift apart.
  */
 export const imports = {
-  upload: (file, { broker, owner, confirm } = {}) => {
+  upload: (files, { broker, owner, confirm } = {}) => {
     const form = new FormData();
-    form.append('file', file);
+    // One field name, repeated: several tradebooks reconcile as one batch, so
+    // a sale in one file can find the shares another file bought.
+    [].concat(files).forEach((file) => form.append('file', file));
     if (broker) form.append('broker', broker);
     if (owner) form.append('owner', owner);
     if (confirm) form.append('confirm', 'true');
     return api.post('/imports/', form);
   },
+};
+
+/**
+ * Notices are derived from the ledger on every call rather than stored, so this
+ * is a plain read; `mark` records the only part that is kept - seen, dismissed.
+ */
+export const notifications = {
+  list: (options) => api.get('/notifications/', options),
+  mark: (payload) => api.post('/notifications/', payload),
 };
 
 export const dashboard = {

@@ -357,14 +357,28 @@ class NormalizedTransaction:
     trade_id: str = ""
     order_id: str = ""
     external_ref: str = ""
+    #: The upload it was read from. Several files import as one batch, and a
+    #: row is worth nothing to the person checking it if they cannot see which
+    #: file made the claim.
+    source: str = ""
 
     @property
     def key(self):
         """What makes two rows the same instrument: the ISIN if there is one.
 
         A ticker gets renamed and reused; an ISIN does not.
+
+        The exchange is deliberately *not* part of it. One demat account holds
+        one pile of shares, and buying on the NSE to sell on the BSE is ordinary;
+        keying on the exchange splits that pile in two and then refuses the half
+        holding the sales for having no purchases behind it.
+
+        ponytail: two different companies sharing a ticker across the two
+        exchanges would now merge. Rare, and far cheaper than the split it
+        replaces. If it ever bites, resolve the ISIN before grouping rather than
+        putting the exchange back.
         """
-        return self.isin.upper() or f"{self.exchange.upper()}:{self.symbol.upper()}"
+        return self.isin.upper() or self.symbol.upper()
 
 
 def _text(row, index):
@@ -425,7 +439,7 @@ def _ref(broker, trade_id, symbol, kind, when, quantity, price):
     return f"{broker}:{trade_id[:24]}:{hashlib.sha1(facts).hexdigest()[:10]}"
 
 
-def parse(sheets, detection):
+def parse(sheets, detection, source=""):
     """Rows into `NormalizedTransaction`s, plus the rows we would not touch.
 
     A row we cannot read is never guessed at: it comes back as a problem with
@@ -437,12 +451,18 @@ def parse(sheets, detection):
     columns = detection.columns
     trades, problems = [], []
 
+    def problem(line, reason, symbol=None):
+        entry = {"row": line, "reason": reason, "file": source}
+        if symbol is not None:
+            entry["symbol"] = symbol
+        problems.append(entry)
+
     for offset, row in enumerate(sheet.rows[detection.header_row + 1 :]):
         line = detection.header_row + 2 + offset  # 1-based, as a spreadsheet counts
         if not row or not any(_norm(cell) for cell in row):
             continue
         if len(trades) >= MAX_ROWS:
-            problems.append({"row": line, "reason": f"Stopped after {MAX_ROWS} rows."})
+            problem(line, f"Stopped after {MAX_ROWS} rows.")
             break
 
         symbol = _text(row, columns.get("symbol")).upper()
@@ -457,27 +477,23 @@ def parse(sheets, detection):
         if not symbol:
             continue  # totals row, footnote, spacer
         if segment and not any(part in segment for part in spec.equity_segments):
-            problems.append(
-                {"row": line, "symbol": symbol, "reason": f"{segment} is not an equity trade."}
-            )
+            problem(line, f"{segment} is not an equity trade.", symbol)
             continue
         kind = spec.sides.get(side)
         if kind is None:
-            problems.append(
-                {"row": line, "symbol": symbol, "reason": f"'{side or '-'}' is not a buy or a sell."}
-            )
+            problem(line, f"'{side or '-'}' is not a buy or a sell.", symbol)
             continue
         if when is None:
-            problems.append({"row": line, "symbol": symbol, "reason": "The trade date is unreadable."})
+            problem(line, "The trade date is unreadable.", symbol)
             continue
         if when > date.today():
-            problems.append({"row": line, "symbol": symbol, "reason": "The trade date is in the future."})
+            problem(line, "The trade date is in the future.", symbol)
             continue
         if quantity is None or quantity <= 0:
-            problems.append({"row": line, "symbol": symbol, "reason": "The quantity is not a number above zero."})
+            problem(line, "The quantity is not a number above zero.", symbol)
             continue
         if price is None or price < 0:
-            problems.append({"row": line, "symbol": symbol, "reason": "The price is not a number."})
+            problem(line, "The price is not a number.", symbol)
             continue
 
         trade_id = _text(row, columns.get("trade_id"))
@@ -496,6 +512,7 @@ def parse(sheets, detection):
                 trade_id=trade_id,
                 order_id=_text(row, columns.get("order_id")),
                 external_ref=_ref(spec.broker, trade_id, symbol, kind, when, quantity, price),
+                source=source,
             )
         )
 

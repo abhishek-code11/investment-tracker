@@ -6,19 +6,27 @@ import { CloseIcon } from './Icons';
 export function Modal({ open, title, description, onClose, children, footer }) {
   const sheetRef = useRef(null);
 
+  // Opening is the only thing that should move focus or lock the page. Keeping
+  // this on `open` alone matters: an inline `onClose` changes identity on every
+  // parent render, and a modal whose fields live in that same parent would then
+  // re-run this between two keystrokes and drag focus back to the close button.
+  useEffect(() => {
+    if (!open) return undefined;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    sheetRef.current?.querySelector('input, select, textarea, button')?.focus();
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, [open]);
+
   useEffect(() => {
     if (!open) return undefined;
     const onKeyDown = (event) => {
       if (event.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKeyDown);
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    sheetRef.current?.querySelector('input, select, textarea, button')?.focus();
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = previous;
-    };
+    return () => document.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
   if (!open) return null;

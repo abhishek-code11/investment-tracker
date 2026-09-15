@@ -101,6 +101,40 @@ def record_buy(
     return transaction
 
 
+def record_split(
+    investment,
+    *,
+    txn_date,
+    ratio,
+    notes="",
+    user=None,
+    external_ref="",
+):
+    """Multiply the units held, divide what each one cost.
+
+    Not a trade: no money moves, nothing is disposed of and no gain is booked.
+    Each open lot keeps its own acquisition date, so a holding split after three
+    years is still held for three years - which is what the tax on it turns on.
+
+    Quantity is a required, positive column on every row, and a split has no
+    quantity of its own; it carries 1 and the real figure lives in `ratio`.
+    """
+    transaction = Transaction.objects.create(
+        investment=investment,
+        kind=TransactionKind.SPLIT,
+        txn_date=txn_date,
+        quantity=Decimal("1"),
+        price_per_unit=ZERO,
+        charges=ZERO,
+        amount=ZERO,
+        ratio=ratio,
+        notes=notes,
+        external_ref=external_ref,
+        created_by=user,
+    )
+    return transaction
+
+
 def record_sell(
     investment,
     *,

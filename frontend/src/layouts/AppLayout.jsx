@@ -1,5 +1,6 @@
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../features/auth/AuthContext';
+import { NotificationsBell } from '../features/notifications/NotificationsBell';
 import { ThemeToggle } from '../features/theme/ThemeToggle';
 import {
   ChartIcon,
@@ -7,6 +8,7 @@ import {
   HouseIcon,
   ListIcon,
   TagIcon,
+  TrashIcon,
   UploadIcon,
   UserIcon,
   UsersIcon,
@@ -20,6 +22,7 @@ const NAV = [
   { to: '/reports', label: 'Reports', Icon: ChartIcon },
   { to: '/users', label: 'Users', Icon: UsersIcon, adminOnly: true },
   { to: '/families', label: 'Families', Icon: HouseIcon, superAdminOnly: true },
+  { to: '/delete-data', label: 'Delete', Icon: TrashIcon },
   { to: '/profile', label: 'Profile', Icon: UserIcon },
 ];
 
@@ -31,6 +34,7 @@ const TITLES = {
   '/reports': 'Reports',
   '/users': 'Members',
   '/families': 'Families',
+  '/delete-data': 'Delete data',
   '/profile': 'Profile',
 };
 
@@ -80,6 +84,7 @@ export function AppLayout() {
               </div>
             </div>
             <div className="topbar-actions">
+              <NotificationsBell />
               <ThemeToggle />
             </div>
           </div>

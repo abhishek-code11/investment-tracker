@@ -37,8 +37,10 @@ from .models import (
 )
 
 ZERO = Decimal("0")
+ONE = Decimal("1")
 
-#: More than this and the preview is a wall rather than a check.
+#: More than this listed and the preview is a wall rather than a check. It caps
+#: what is *shown*, never what is imported - a file is not silently trimmed.
 MAX_GROUPS = 200
 
 
@@ -52,9 +54,17 @@ class Group:
     name: str = ""
     exchange: str = ""
     investment: object = None
+    #: The uploads this instrument's trades came out of.
+    sources: list = field(default_factory=list)
     fresh: list = field(default_factory=list)
     duplicates: list = field(default_factory=list)
     problem: str = ""
+    #: Something worth saying about this instrument that does not stop it
+    #: importing. A `problem` refuses; a `note` only warns.
+    note: str = ""
+    #: Splits found in the file, as {"txn_date", "ratio", "rows"}. Each replaces
+    #: the sell-and-rebuy pair the broker wrote, which is not a trade at all.
+    splits: list = field(default_factory=list)
 
     @property
     def buys(self):
@@ -72,6 +82,7 @@ class Group:
             "isin": self.isin,
             "name": self.name or self.symbol,
             "exchange": self.exchange,
+            "sources": self.sources,
             "investment_id": self.investment.id if self.investment else None,
             "investment_name": self.investment.name if self.investment else None,
             "action": "SKIP" if self.problem else ("ADD" if self.investment else "CREATE"),
@@ -90,6 +101,11 @@ class Group:
             "first_date": dates[0] if dates else None,
             "last_date": dates[-1] if dates else None,
             "problem": self.problem,
+            "note": self.note,
+            "splits": [
+                {"txn_date": split["txn_date"], "ratio": metrics.qty(split["ratio"])}
+                for split in self.splits
+            ],
         }
 
 
@@ -138,7 +154,9 @@ def plan(trades, *, owner, visible):
 
     groups = []
     for key, rows in grouped.items():
-        rows.sort(key=lambda trade: (trade.txn_date, trade.row))
+        # `row` is a line number within one file, so the file has to come first
+        # or two uploads interleave by line rather than staying in order.
+        rows.sort(key=lambda trade: (trade.txn_date, trade.source, trade.row))
         first = rows[0]
         investment = by_isin.get(first.isin.upper()) if first.isin else None
         if investment is None:
@@ -151,13 +169,16 @@ def plan(trades, *, owner, visible):
             name=next((trade.name for trade in rows if trade.name), ""),
             exchange=first.exchange,
             investment=investment,
+            sources=sorted({trade.source for trade in rows if trade.source}),
         )
+        rows = _detect_splits(group, rows)
         _split_already_recorded(group, rows)
         _check_ledger(group)
+        _note_unidentified(group)
         groups.append(group)
 
-    groups.sort(key=lambda item: (item.problem == "", item.symbol), reverse=True)
-    return groups[:MAX_GROUPS]
+    groups.sort(key=lambda item: (bool(item.problem), item.symbol))
+    return groups
 
 
 def _fill_missing_isins(trades):
@@ -167,17 +188,131 @@ def _fill_missing_isins(trades):
     through two brokers - or the same one on both exchanges - would otherwise
     land as two holdings. The security master already knows the mapping; where
     it does not, the ticker is still what we group on.
+
+    Upstox also writes the *BSE scrip code* where a ticker belongs, and not
+    consistently: the same company is "532648" in one year's file and "YESBANK"
+    in another. A number prices nothing and matches no other broker's export, so
+    it is translated back to the ticker here, before anything is grouped.
+
+    Nothing is invented: a code the security master does not know is left exactly
+    as it came in.
     """
     missing = {trade.symbol for trade in trades if not trade.isin}
     if not missing:
         return
+
+    codes = {symbol for symbol in missing if symbol.isdigit()}
+    by_code = {
+        security.bse_code: security
+        for security in Security.objects.filter(bse_code__in=codes).exclude(isin="")
+    }
     known = {
         security.symbol.upper(): security.isin
         for security in Security.objects.filter(symbol__in=missing).exclude(isin="")
     }
+
     for trade in trades:
-        if not trade.isin:
-            trade.isin = known.get(trade.symbol.upper(), "")
+        if trade.isin:
+            continue
+        # A number is never a ticker, so the code wins where we can read it.
+        security = by_code.get(trade.symbol)
+        if security is not None:
+            trade.isin = security.isin
+            trade.symbol = security.symbol
+            continue
+        trade.isin = known.get(trade.symbol.upper(), "")
+
+
+#: A broker reprices a split to 2dp, so the rebuy is worth a rupee or two more
+#: than the sell it reverses. Wide enough for that, far too narrow for a trade.
+SPLIT_VALUE_TOLERANCE = Decimal("0.01")
+
+
+def _detect_splits(group, rows):
+    """Pull the sell-and-rebuy pairs a split is posted as out of the trades.
+
+    A broker cannot write "this split 1:10" into a tradebook, so it writes the
+    only thing the format allows: the whole holding sold at what it cost, and
+    bought straight back at a tenth of the price. Booked literally that is a
+    disposal of the entire position - fictitious gains against whichever lots
+    FIFO happens to reach, and a holding period restarting on the split date,
+    which is what the tax on it turns on.
+
+    The signature is unmistakable and cheap to test: on one day the sales come
+    to exactly the whole position, the purchases put back the same money at a
+    different number of units. Returns the rows that are real trades.
+
+    ponytail: a genuine round-trip of the entire holding, rebought the same day
+    for the same money at a different price, would be read as a split. It needs
+    all three to coincide. If it ever happens, ask rather than guess.
+    """
+    by_date = defaultdict(list)
+    for trade in rows:
+        by_date[trade.txn_date].append(trade)
+
+    position = ZERO
+    collapsed = set()
+    for txn_date in sorted(by_date):
+        day = by_date[txn_date]
+        sells = [trade for trade in day if trade.kind == TransactionKind.SELL]
+        buys = [trade for trade in day if trade.kind == TransactionKind.BUY]
+        sold = sum((trade.quantity for trade in sells), ZERO)
+        bought = sum((trade.quantity for trade in buys), ZERO)
+
+        if sells and buys and position > 0 and sold == position and bought != sold:
+            out = sum((t.quantity * t.price_per_unit for t in sells), ZERO)
+            back = sum((t.quantity * t.price_per_unit for t in buys), ZERO)
+            if out > 0 and abs(back - out) <= out * SPLIT_VALUE_TOLERANCE:
+                ratio = metrics.qty(bought / sold)
+                group.splits.append(
+                    {
+                        "txn_date": txn_date,
+                        "ratio": ratio,
+                        "rows": len(day),
+                        "already": _split_on_file(group, txn_date, ratio),
+                    }
+                )
+                collapsed.update(id(trade) for trade in day)
+                position = bought
+                continue
+
+        position += bought - sold
+
+    if not collapsed:
+        return rows
+    return [trade for trade in rows if id(trade) not in collapsed]
+
+
+def _split_on_file(group, txn_date, ratio):
+    """Has this split already been recorded against the holding?
+
+    Re-uploading a tradebook must stay a no-op, and the rows a split is written
+    as are dropped rather than saved - so there is no trade reference to match
+    on the second pass. The split itself is the thing to look for.
+    """
+    if group.investment is None:
+        return False
+    return any(
+        txn.kind == TransactionKind.SPLIT and txn.txn_date == txn_date and txn.ratio == ratio
+        for txn in group.investment.transactions.all()
+    )
+
+
+def _note_unidentified(group):
+    """Say so when a scrip code could not be turned into a ticker.
+
+    The trades are fine and import in full, but the holding will carry a number
+    where its ticker belongs, and a number quotes no price - so the position
+    would sit at cost for ever with nothing on screen explaining why. Delisted,
+    debt and SME scrips are absent from BSE's active list and land here.
+    """
+    if group.isin or not group.symbol.isdigit():
+        return
+    group.note = (
+        f"{group.symbol} is a scrip code, not a ticker, and we could not identify it. "
+        "This imports normally, but it will not fetch a price until you set the ticker "
+        "on the holding."
+    )
 
 
 def _split_already_recorded(group, rows):
@@ -223,17 +358,33 @@ def _check_ledger(group):
     if not group.fresh:
         return
     existing = list(group.investment.transactions.all()) if group.investment else []
-    proposed = existing + [
-        Transaction(
-            kind=trade.kind,
-            txn_date=trade.txn_date,
-            quantity=trade.quantity,
-            price_per_unit=trade.price_per_unit,
-            charges=ZERO,
-            amount=metrics.money(trade.quantity * trade.price_per_unit),
-        )
-        for trade in group.fresh
-    ]
+    proposed = (
+        existing
+        + [
+            Transaction(
+                kind=trade.kind,
+                txn_date=trade.txn_date,
+                quantity=trade.quantity,
+                price_per_unit=trade.price_per_unit,
+                charges=ZERO,
+                amount=metrics.money(trade.quantity * trade.price_per_unit),
+            )
+            for trade in group.fresh
+        ]
+        + [
+            Transaction(
+                kind=TransactionKind.SPLIT,
+                txn_date=split["txn_date"],
+                quantity=ONE,
+                price_per_unit=ZERO,
+                charges=ZERO,
+                amount=ZERO,
+                ratio=split["ratio"],
+            )
+            for split in group.splits
+            if not split["already"]
+        ]
+    )
     state = metrics.build_lots(proposed)
     if state["oversold"] > 0:
         group.problem = (
@@ -244,10 +395,16 @@ def _check_ledger(group):
 
 
 def summarise(groups, row_problems):
-    """The preview payload: what will happen, per holding, and what will not."""
+    """The preview payload: what will happen, per holding, and what will not.
+
+    Only the first `MAX_GROUPS` instruments are listed - past that the page is a
+    wall, not a check - but every total counts the whole file, and `not_shown`
+    says how many were left off the list. What is imported is never trimmed.
+    """
     usable = [group for group in groups if not group.problem]
     return {
-        "groups": [group.as_dict() for group in groups],
+        "groups": [group.as_dict() for group in groups[:MAX_GROUPS]],
+        "not_shown": max(0, len(groups) - MAX_GROUPS),
         "row_problems": row_problems,
         "totals": {
             "instruments": len(groups),
@@ -257,6 +414,9 @@ def summarise(groups, row_problems):
             "duplicates": sum(len(group.duplicates) for group in groups),
             "skipped_rows": len(row_problems),
             "blocked": sum(1 for group in groups if group.problem),
+            "splits": sum(
+                1 for group in usable for split in group.splits if not split["already"]
+            ),
             "invested": metrics.money(
                 sum(
                     (
@@ -272,27 +432,55 @@ def summarise(groups, row_problems):
 
 
 @db_transaction.atomic
-def apply(groups, *, owner, user, broker_label=""):
+def apply(groups, *, owner, user):
     """Post every fresh trade. All of it or none of it.
 
     Trades go in through `ledger`, the same writer the buy and sell endpoints
     use, so FIFO cost basis, the realised gain frozen onto each sale and the
     position's status all come out identical to typing them in by hand.
     """
-    created, updated, posted = [], [], 0
+    created, updated, posted, splits_posted = [], [], 0, 0
 
     for group in groups:
-        if group.problem or not group.fresh:
+        pending = [split for split in group.splits if not split["already"]]
+        if group.problem or not (group.fresh or pending):
             continue
 
         investment = group.investment
         if investment is None:
-            investment = _create_holding(group, owner=owner, broker_label=broker_label)
+            investment = _create_holding(group, owner=owner)
             created.append(investment)
         else:
             updated.append(investment)
 
-        for trade in sorted(group.fresh, key=lambda item: (item.txn_date, item.row)):
+        # Splits post in date order alongside the trades, never after them: a
+        # sale following a split has to find the multiplied units, and
+        # `record_sell` works its FIFO out from the ledger as it stands.
+        timeline = [
+            (trade.txn_date, 0 if trade.kind == TransactionKind.BUY else 2, trade.source, trade.row, trade)
+            for trade in group.fresh
+        ] + [(split["txn_date"], 1, "", 0, split) for split in pending]
+
+        # ponytail: one ledger call per trade, and `record_sell` re-reads the
+        # holding's whole ledger to work out FIFO - O(n^2) reads on a sell-heavy
+        # file. Going through `ledger` is the point (an imported trade books what
+        # a typed one books), and real tradebooks are hundreds of rows. If a
+        # multi-thousand-row import starts timing out, carry the lot state across
+        # the loop per group rather than refetching it per sale.
+        for _, _, _, _, item in sorted(timeline, key=lambda row: row[:4]):
+            if isinstance(item, dict):
+                ledger.record_split(
+                    investment,
+                    txn_date=item["txn_date"],
+                    ratio=item["ratio"],
+                    notes=f"1:{metrics.qty(item['ratio']).normalize()} split, from the tradebook",
+                    user=user,
+                    external_ref=f"SPLIT:{item['txn_date']}:{item['ratio']}",
+                )
+                splits_posted += 1
+                continue
+
+            trade = item
             write = ledger.record_buy if trade.kind == TransactionKind.BUY else ledger.record_sell
             write(
                 investment,
@@ -303,7 +491,7 @@ def apply(groups, *, owner, user, broker_label=""):
                 # and taxes are on a different report, so charges stay at zero
                 # rather than being invented.
                 charges=ZERO,
-                notes=f"Imported from {broker_label}" if broker_label else "Imported",
+                notes=f"Imported from {trade.source}" if trade.source else "Imported",
                 user=user,
                 external_ref=trade.external_ref,
             )
@@ -311,6 +499,7 @@ def apply(groups, *, owner, user, broker_label=""):
 
     return {
         "trades_added": posted,
+        "splits_added": splits_posted,
         "holdings_created": len(created),
         "holdings_updated": len(updated),
         "created": [{"id": item.id, "name": item.name} for item in created],
@@ -318,7 +507,7 @@ def apply(groups, *, owner, user, broker_label=""):
     }
 
 
-def _create_holding(group, *, owner, broker_label):
+def _create_holding(group, *, owner):
     """A share holding for an instrument the portfolio has never seen.
 
     The name comes from the security master where we have it, so an import
@@ -334,8 +523,10 @@ def _create_holding(group, *, owner, broker_label):
         owner=owner,
         category=Category.STOCK,
         name=(group.name or (security.name if security else "") or group.symbol)[:160],
-        opened_on=min(trade.txn_date for trade in group.fresh),
-        notes=f"Imported from {broker_label}" if broker_label else "",
+        opened_on=min(
+            trade.txn_date for trade in (group.fresh or [])
+        ) if group.fresh else min(split["txn_date"] for split in group.splits),
+        notes=f"Imported from {', '.join(group.sources)}" if group.sources else "",
     )
     StockDetail.objects.create(
         investment=investment,

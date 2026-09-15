@@ -23,6 +23,12 @@ from .models import Category, PayoutFrequency, Status
 MONEY_CONTEXT = Context(prec=60, rounding=ROUND_HALF_UP)
 
 ZERO = Decimal("0")
+ONE = Decimal("1")
+
+#: Within one day: buy, then split, then sell. A same-day purchase stays
+#: available to a same-day sale however the broker ordered the rows, and a split
+#: lands after the day's purchases and before the day's sales.
+_REPLAY_ORDER = {"BUY": 0, "SPLIT": 1, "SELL": 2}
 CENT = Decimal("0.01")
 MICRO = Decimal("0.000001")
 HUNDRED = Decimal("100")
@@ -186,7 +192,7 @@ def transaction_flows(transactions, as_of):
     """Purchases as money out, sales as money in, dated."""
     flows = []
     for txn in transactions:
-        if txn.txn_date > as_of:
+        if txn.txn_date > as_of or txn.kind == "SPLIT":
             continue
         flows.append((txn.txn_date, -txn.amount if txn.kind == "BUY" else txn.amount))
     return flows
@@ -251,37 +257,58 @@ def build_lots(transactions):
     an earlier sale may already have eaten it, and the holding period of a gain
     follows the units that left rather than the position's opening date.
     """
-    ordered = sorted(transactions, key=lambda t: (t.txn_date, t.id or 0))
+    # One chronological pass, because a split has to land *between* the sales
+    # before it and the sales after it - the lots it multiplies are whichever
+    # ones are open at that moment, and nothing else.
+    #
+    # Within a day the order is buy, then split, then sell. That keeps a
+    # same-day purchase available to a same-day sale however the broker happened
+    # to list the rows, and it is what makes a purchase unreachable from a sale
+    # that predates it: the lot simply does not exist yet when the sale is
+    # reached. (That used to need an explicit date guard, after a correction
+    # which moved a purchase past the sale depending on it passed validation and
+    # then broke the position it had just orphaned.)
+    ordered = sorted(
+        transactions, key=lambda t: (t.txn_date, _REPLAY_ORDER.get(t.kind, 3), t.id or 0)
+    )
 
     lots = []
     by_id = {}
-    for txn in ordered:
-        if txn.kind != "BUY":
-            continue
-        lot = {
-            "txn": txn,
-            "quantity": txn.quantity,
-            "remaining": txn.quantity,
-            "cost_per_unit": (txn.amount / txn.quantity) if txn.quantity else ZERO,
-        }
-        lots.append(lot)
-        if txn.id is not None:
-            by_id[txn.id] = lot
-
     oversold = ZERO
     sales = []
+
     for txn in ordered:
+        if txn.kind == "BUY":
+            lot = {
+                "txn": txn,
+                "quantity": txn.quantity,
+                "remaining": txn.quantity,
+                "cost_per_unit": (txn.amount / txn.quantity) if txn.quantity else ZERO,
+            }
+            lots.append(lot)
+            if txn.id is not None:
+                by_id[txn.id] = lot
+            continue
+
+        if txn.kind == "SPLIT":
+            # No money moves and nothing is disposed of. Each open lot keeps its
+            # own cost and its own acquisition date - which is the point, since
+            # both the holding period and the cost basis follow the original
+            # purchase, not the split.
+            ratio = txn.ratio or ONE
+            if ratio <= 0:
+                continue
+            for lot in lots:
+                lot["quantity"] *= ratio
+                lot["remaining"] *= ratio
+                lot["cost_per_unit"] /= ratio
+            continue
+
         if txn.kind != "SELL":
             continue
+
         outstanding = txn.quantity
         consumed = []
-
-        # Units cannot come out of a purchase that had not happened yet. Without
-        # this a sale would quietly draw on a *later* buy, which is how a
-        # correction that moved a purchase past the sale depending on it passed
-        # `ledger_problem` and then broke the position it had just orphaned.
-        def in_time(lot):
-            return lot["txn"].txn_date <= txn.txn_date
 
         def take(lot):
             nonlocal outstanding
@@ -293,14 +320,13 @@ def build_lots(transactions):
             consumed.append((lot, taken))
 
         named = by_id.get(getattr(txn, "source_lot_id", None))
-        if named is not None and in_time(named):
+        if named is not None:
             take(named)
 
         for lot in lots:  # oldest first
             if outstanding <= 0:
                 break
-            if in_time(lot):
-                take(lot)
+            take(lot)
 
         oversold += outstanding
         sales.append({"sale": txn, "consumed": consumed, "unmatched": outstanding})
@@ -356,6 +382,8 @@ def walk_ledger(transactions):
     total_charges = ZERO
 
     for txn in transactions:
+        if txn.kind == "SPLIT":
+            continue  # no money moved, so it belongs in no total here
         total_charges += txn.charges
         if txn.kind == "BUY":
             total_bought += txn.amount
@@ -459,12 +487,12 @@ def rebook_sales(transactions):
     from numbers that have since changed, so leaving them would report a gain
     the ledger no longer supports. Returns the sales whose figures moved.
     """
-    ordered = sorted(transactions, key=lambda t: (t.txn_date, t.id or 0))
+    ordered = sorted(transactions, key=lambda t: (t.txn_date, _REPLAY_ORDER.get(t.kind, 3), t.id or 0))
     history = []
     changed = []
 
     for txn in ordered:
-        if txn.kind == "BUY":
+        if txn.kind in ("BUY", "SPLIT"):
             history.append(txn)
             continue
 

@@ -4,17 +4,21 @@ import { imports as importsApi } from '../../api/endpoints';
 import { useAuth } from '../auth/AuthContext';
 import { OwnerFilter } from '../users/OwnerFilter';
 import { Alert, Badge, Button, Card, Stat, StatePanel } from '../../components/Ui';
-import { currency, formatDate, quantity } from '../../utils/format';
+import { currency, formatDate, quantity, toNumber } from '../../utils/format';
 
 /**
- * Bring a broker's own tradebook in.
+ * Bring a broker's own tradebooks in.
  *
  * The upload is read twice on purpose: once to show what it would do, once to
  * do it. Nothing is stored in between, so closing the tab half way through
  * leaves nothing behind, and the preview cannot promise something the import
  * then does differently - it is the same request with `confirm` set.
  *
- * The file is never trusted to say whose it is: the server reads the columns.
+ * Several files go up together and reconcile as one batch, because a year is
+ * exported a quarter at a time and a sale in one file is routinely paid for by
+ * a purchase in another.
+ *
+ * A file is never trusted to say whose it is: the server reads the columns.
  * When it is not sure, this page asks rather than letting it guess.
  */
 
@@ -36,13 +40,38 @@ const FIELD_LABELS = {
 const ACTION_LABELS = {
   CREATE: { text: 'New holding', tone: 'accent' },
   ADD: { text: 'Add to existing', tone: 'neutral' },
-  SKIP: { text: 'Skipped', tone: 'warning' },
+  SKIP: { text: 'Blocked', tone: 'warning' },
+  ERROR: { text: 'Not read', tone: 'warning' },
+};
+
+const FILTERS = [
+  { value: '', label: 'All' },
+  { value: 'CREATE', label: 'New' },
+  { value: 'ADD', label: 'Existing' },
+  { value: 'SKIP', label: 'Blocked' },
+  { value: 'ERROR', label: 'Not read' },
+];
+
+const SORTS = [
+  { value: 'problem', label: 'Problems first' },
+  { value: 'symbol', label: 'Symbol A–Z' },
+  { value: 'invested', label: 'Largest first' },
+  { value: 'trades', label: 'Most trades' },
+];
+
+const bySymbol = (a, b) => a.symbol.localeCompare(b.symbol);
+
+const SORTERS = {
+  symbol: bySymbol,
+  invested: (a, b) => b.invested - a.invested || bySymbol(a, b),
+  trades: (a, b) => b.trades - a.trades || bySymbol(a, b),
+  problem: (a, b) => Number(Boolean(b.problem)) - Number(Boolean(a.problem)) || bySymbol(a, b),
 };
 
 export function ImportPage() {
   const { isAdmin } = useAuth();
   const inputRef = useRef(null);
-  const [file, setFile] = useState(null);
+  const [files, setFiles] = useState([]);
   const [broker, setBroker] = useState('');
   const [owner, setOwner] = useState(null);
   const [result, setResult] = useState(null);
@@ -51,7 +80,7 @@ export function ImportPage() {
   const [pending, setPending] = useState('');
 
   const send = async (chosen, options = {}) => {
-    if (!chosen) return;
+    if (!chosen || !chosen.length) return;
     setError(null);
     setPending(options.confirm ? 'commit' : 'preview');
     try {
@@ -66,16 +95,25 @@ export function ImportPage() {
     }
   };
 
-  const choose = (chosen) => {
-    setFile(chosen);
+  const choose = (list) => {
+    const chosen = Array.from(list || []);
+    setFiles(chosen);
     setApplied(null);
     setResult(null);
     setBroker('');
     send(chosen, { broker: '' });
   };
 
+  const chooseOwner = (next) => {
+    setOwner(next);
+    setApplied(null);
+    // The preview on screen belongs to whoever it was read for; read it again
+    // rather than leave one person's numbers above another person's import.
+    if (files.length) send(files, { owner: next });
+  };
+
   const reset = () => {
-    setFile(null);
+    setFiles([]);
     setResult(null);
     setApplied(null);
     setError(null);
@@ -83,22 +121,25 @@ export function ImportPage() {
     if (inputRef.current) inputRef.current.value = '';
   };
 
-  const detection = result?.detection;
+  const detections = result?.detections || [];
+  const needsChoice = detections.some((item) => item.needs_choice);
+  const many = detections.length > 1;
   const preview = result?.preview;
   const totals = preview?.totals;
 
   return (
     <div className="stack" style={{ paddingTop: 16 }}>
       <p className="faint" style={{ maxWidth: '62ch' }}>
-        Upload a tradebook from Zerodha (Kite) or Upstox and every share trade in it becomes part
+        Upload tradebooks from Zerodha (Kite) or Upstox and every share trade in them becomes part
         of your ledger — matched to holdings you already have, and dated as it actually happened.
-        Nothing is written until you say so.
+        Pick as many files as you like; they are read as one batch. Nothing is written until you
+        say so.
       </p>
 
       <Card>
         <div className="card-head">
           <h2>1. Choose the file</h2>
-          {file && (
+          {files.length > 0 && (
             <Button variant="ghost" size="sm" onClick={reset}>
               Start again
             </Button>
@@ -106,18 +147,20 @@ export function ImportPage() {
         </div>
 
         <div className="field">
-          <label htmlFor="tradebook">Tradebook (.csv or .xlsx)</label>
+          <label htmlFor="tradebook">Tradebooks (.csv or .xlsx)</label>
           <input
             id="tradebook"
             ref={inputRef}
             className="control"
             type="file"
+            multiple
             accept=".csv,.xlsx,text/csv"
-            onChange={(event) => choose(event.target.files?.[0] || null)}
+            onChange={(event) => choose(event.target.files)}
           />
           <span className="field-hint">
-            Zerodha: Console → Reports → Tradebook. Upstox: Reports → Trades. Charges are not in a
-            tradebook, so imported trades carry none.
+            Zerodha: Console → Reports → Tradebook. Upstox: Reports → Trades. Several files at once
+            is fine — a sale in one finds the shares another bought. Charges are not in a tradebook,
+            so imported trades carry none.
           </span>
         </div>
 
@@ -125,31 +168,40 @@ export function ImportPage() {
           <div style={{ marginTop: 12, maxWidth: 260 }}>
             <OwnerFilter
               value={owner}
-              onChange={setOwner}
+              onChange={chooseOwner}
               label="Import into"
               allLabel="My own portfolio"
             />
           </div>
         )}
 
-        {pending === 'preview' && <p className="faint">Reading the file…</p>}
+        {pending === 'preview' && (
+          <p className="faint">Reading {files.length > 1 ? `${files.length} files` : 'the file'}…</p>
+        )}
         {error && <Alert tone="warning">{error}</Alert>}
       </Card>
 
-      {detection && (
+      {detections.length > 0 && (
         <Card>
           <div className="card-head">
-            <h2>2. What it is</h2>
-            {!detection.needs_choice && (
-              <span className="faint">{Math.round(detection.confidence * 100)}% match</span>
-            )}
+            <h2>2. What {many ? 'they are' : 'it is'}</h2>
+            <span className="faint">
+              {detections.length} {many ? 'files' : 'file'}
+            </span>
           </div>
 
-          {detection.needs_choice ? (
-            <div className="stack-sm">
+          <div className="rows">
+            {detections.map((item) => (
+              <FileReading key={item.file} detection={item} />
+            ))}
+          </div>
+
+          {needsChoice && (
+            <div className="stack-sm" style={{ marginTop: 12 }}>
               <Alert tone="info">
-                {detection.reason || 'We could not tell which report that file is.'} Pick it
-                yourself and we will read it that way.
+                {many
+                  ? 'One of those files does not match a report we know. Name it yourself and we will read the unrecognised ones that way.'
+                  : `${detections[0].reason || 'We could not tell which report that file is.'} Pick it yourself and we will read it that way.`}
               </Alert>
               <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <label className="field" style={{ minWidth: 220 }}>
@@ -160,30 +212,20 @@ export function ImportPage() {
                     onChange={(event) => setBroker(event.target.value)}
                   >
                     <option value="">Choose a broker…</option>
-                    {(detection.choices || []).map((choice) => (
+                    {(detections[0].choices || []).map((choice) => (
                       <option key={choice.broker} value={choice.broker}>
                         {choice.broker_label} {choice.report_label.toLowerCase()}
                       </option>
                     ))}
                   </select>
                 </label>
-                <Button disabled={!broker} loading={pending === 'preview'} onClick={() => send(file)}>
-                  Read the file
+                <Button
+                  disabled={!broker}
+                  loading={pending === 'preview'}
+                  onClick={() => send(files)}
+                >
+                  Read {many ? 'the files' : 'the file'}
                 </Button>
-              </div>
-            </div>
-          ) : (
-            <div className="stack-sm">
-              <p>
-                <strong>{detection.broker_label}</strong> {detection.report_label.toLowerCase()}
-                {detection.sheet ? ` · sheet “${detection.sheet}”` : ''}
-              </p>
-              <div className="chips" style={{ flexWrap: 'wrap' }}>
-                {Object.entries(detection.columns || {}).map(([field, header]) => (
-                  <span className="chip" key={field} aria-disabled="true">
-                    {FIELD_LABELS[field] || field} ← {header}
-                  </span>
-                ))}
               </div>
             </div>
           )}
@@ -200,7 +242,7 @@ export function ImportPage() {
               <Stat label="Trades to import" value={totals.trades} />
               <Stat label="New holdings" value={totals.new_holdings} />
               <Stat label="Already on file" value={totals.duplicates} />
-              <Stat label="Rows skipped" value={totals.skipped_rows + totals.blocked} />
+              <Stat label="Rows skipped" value={totals.skipped_rows} />
             </div>
             {totals.trades > 0 && (
               <p className="faint" style={{ marginTop: 10 }}>
@@ -208,39 +250,15 @@ export function ImportPage() {
                 {totals.instruments === 1 ? 'instrument' : 'instruments'}.
               </p>
             )}
+            {totals.blocked > 0 && (
+              <p className="faint" style={{ marginTop: 6 }}>
+                {totals.blocked} {totals.blocked === 1 ? 'instrument was' : 'instruments were'}{' '}
+                left out — each says why below.
+              </p>
+            )}
           </Card>
 
-          {preview.groups.length === 0 ? (
-            <StatePanel
-              title="Nothing to import"
-              message="No share trades were found in that file."
-            />
-          ) : (
-            <div className="stack-sm">
-              {preview.groups.map((group) => (
-                <GroupRow key={group.key} group={group} />
-              ))}
-            </div>
-          )}
-
-          {preview.row_problems.length > 0 && (
-            <Card>
-              <div className="card-head">
-                <h2>Rows we left alone</h2>
-              </div>
-              <ul className="faint" style={{ margin: 0, paddingLeft: 18 }}>
-                {preview.row_problems.slice(0, 12).map((problem) => (
-                  <li key={`${problem.row}-${problem.reason}`}>
-                    Row {problem.row}
-                    {problem.symbol ? ` · ${problem.symbol}` : ''} — {problem.reason}
-                  </li>
-                ))}
-                {preview.row_problems.length > 12 && (
-                  <li>and {preview.row_problems.length - 12} more.</li>
-                )}
-              </ul>
-            </Card>
-          )}
+          <PreviewTable preview={preview} applied={applied} />
 
           {applied ? (
             <Alert tone="success">
@@ -256,7 +274,7 @@ export function ImportPage() {
                 className="btn-block"
                 loading={pending === 'commit'}
                 disabled={!totals.trades}
-                onClick={() => send(file, { confirm: true })}
+                onClick={() => send(files, { confirm: true })}
               >
                 {totals.trades
                   ? `Import ${totals.trades} ${totals.trades === 1 ? 'trade' : 'trades'}`
@@ -270,46 +288,315 @@ export function ImportPage() {
   );
 }
 
-/** One instrument in the file: where its trades will land, or why they will not. */
-function GroupRow({ group }) {
-  const action = ACTION_LABELS[group.action] || ACTION_LABELS.ADD;
+/**
+ * Every line the file contained, in one place: the instruments that will land,
+ * and underneath the same filter, the rows the parser would not read at all.
+ * A skipped row never becomes an instrument, so listing it anywhere else is
+ * how it gets missed.
+ *
+ * Rendered twice - cards below 900px, a table above it - which is the pattern
+ * the investments list already uses. A tradebook is checked on a phone more
+ * often than not, and a seven-column table is unreadable there.
+ */
+function PreviewTable({ preview, applied }) {
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState('');
+  const [source, setSource] = useState('');
+  const [sort, setSort] = useState('problem');
+
+  const entries = [
+    ...preview.groups.map((group) => ({
+      id: group.key,
+      symbol: group.symbol,
+      name: group.name,
+      action: group.action,
+      trades: group.new_trades,
+      buys: group.buys,
+      sells: group.sells,
+      unitsIn: group.units_in,
+      unitsOut: group.units_out,
+      invested: toNumber(group.invested),
+      sources: group.sources || [],
+      duplicates: group.duplicates,
+      first: group.first_date,
+      last: group.last_date,
+      into: group.investment_name,
+      problem: group.problem,
+      note: group.note,
+    })),
+    ...preview.row_problems.map((problem, position) => ({
+      id: `row-${problem.row}-${position}`,
+      symbol: problem.symbol || '—',
+      name: `Row ${problem.row}`,
+      action: 'ERROR',
+      trades: 0,
+      buys: 0,
+      sells: 0,
+      invested: 0,
+      sources: problem.file ? [problem.file] : [],
+      duplicates: 0,
+      problem: problem.reason,
+    })),
+  ];
+
+  // Which files fed this batch, so one of several can be looked at alone.
+  const sources = [...new Set(entries.flatMap((entry) => entry.sources))].sort();
+
+  const needle = query.trim().toLowerCase();
+  const matches = (entry) =>
+    !needle ||
+    entry.symbol.toLowerCase().includes(needle) ||
+    (entry.name || '').toLowerCase().includes(needle) ||
+    entry.sources.some((name) => name.toLowerCase().includes(needle));
+
+  const shown = entries
+    .filter(
+      (entry) =>
+        (!filter || entry.action === filter) &&
+        (!source || entry.sources.includes(source)) &&
+        matches(entry),
+    )
+    .sort(SORTERS[sort] || SORTERS.symbol);
+
+  const countOf = (action) =>
+    entries.filter(
+      (entry) => (!action || entry.action === action) && (!source || entry.sources.includes(source)),
+    ).length;
+
   return (
-    <Card className="card-tight">
-      <div className="row-between" style={{ gap: 12, flexWrap: 'wrap', alignItems: 'flex-start' }}>
-        <div style={{ minWidth: 0 }}>
-          <div className="row" style={{ gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
-            <strong>{group.name}</strong>
-            <span className="faint">{group.symbol}</span>
-            <Badge tone={action.tone}>{action.text}</Badge>
-          </div>
-          <div className="faint" style={{ marginTop: 2 }}>
-            {group.new_trades} {group.new_trades === 1 ? 'trade' : 'trades'}
-            {group.buys > 0 && ` · ${quantity(group.units_in)} units in`}
-            {group.sells > 0 && ` · ${quantity(group.units_out)} units out`}
-            {group.duplicates > 0 && ` · ${group.duplicates} already on file`}
-          </div>
-          {group.first_date && (
-            <div className="faint" style={{ marginTop: 2 }}>
-              {formatDate(group.first_date)}
-              {group.last_date !== group.first_date && ` – ${formatDate(group.last_date)}`}
-              {group.investment_name ? ` · into ${group.investment_name}` : ''}
-            </div>
-          )}
-          {group.problem && (
-            <div className="tone-negative" style={{ marginTop: 6, fontSize: 12.5 }}>
-              {group.problem}
-            </div>
+    <Card>
+      <div className="card-head">
+        <h2>Line by line</h2>
+        <span className="faint">
+          {shown.length === entries.length
+            ? `${entries.length} ${entries.length === 1 ? 'line' : 'lines'}`
+            : `${shown.length} of ${entries.length}`}
+        </span>
+      </div>
+
+      <div className="stack-sm" style={{ marginBottom: 12 }}>
+        <input
+          className="control"
+          type="search"
+          value={query}
+          placeholder="Search symbol or company"
+          aria-label="Search this file by symbol or company"
+          onChange={(event) => setQuery(event.target.value)}
+        />
+        <div className="chips" style={{ flexWrap: 'wrap' }}>
+          {FILTERS.map((option) => {
+            const count = countOf(option.value);
+            return (
+              <button
+                key={option.value || 'all'}
+                type="button"
+                className="chip"
+                aria-pressed={filter === option.value}
+                // Nothing of that kind in this file: leave the chip, but dead,
+                // so the count still answers "were there any?".
+                disabled={count === 0 && option.value !== ''}
+                onClick={() => setFilter(option.value)}
+              >
+                {option.label} {count}
+              </button>
+            );
+          })}
+        </div>
+        <div className="row" style={{ gap: 10 }}>
+          <label className="field" style={{ flex: 1 }}>
+            <span className="visually-hidden">Sort by</span>
+            <select className="control" value={sort} onChange={(event) => setSort(event.target.value)}>
+              {SORTS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {sources.length > 1 && (
+            <label className="field" style={{ flex: 1 }}>
+              <span className="visually-hidden">Which file</span>
+              <select
+                className="control"
+                value={source}
+                onChange={(event) => setSource(event.target.value)}
+              >
+                <option value="">Every file</option>
+                {sources.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
         </div>
-        {group.buys > 0 && (
-          <div style={{ textAlign: 'right' }}>
-            <div className="num" style={{ fontWeight: 560 }}>
-              {currency(group.invested)}
-            </div>
-            <div className="faint">purchases</div>
+      </div>
+
+      {shown.length === 0 ? (
+        <StatePanel
+          title={entries.length ? 'No matches' : 'Nothing to import'}
+          message={
+            entries.length
+              ? 'Try a different search, or clear the filters.'
+              : 'No share trades were found in that file.'
+          }
+        />
+      ) : (
+        <>
+          <div className="rows rows-mobile">
+            {shown.map((entry) => (
+              <EntryCard key={entry.id} entry={entry} showSource={sources.length > 1} />
+            ))}
+          </div>
+
+          <div className="table-wrap table-static">
+            <table>
+              <thead>
+                <tr>
+                  <th>Instrument</th>
+                  <th>What happens</th>
+                  <th className="align-right">Trades</th>
+                  <th className="align-right">Units in</th>
+                  <th className="align-right">Units out</th>
+                  <th className="align-right">Invested</th>
+                  <th>Period</th>
+                  {sources.length > 1 && <th>From</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((entry) => (
+                  <EntryRow key={entry.id} entry={entry} showSource={sources.length > 1} />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {preview.not_shown > 0 && (
+        <p className="faint" style={{ marginTop: 10 }}>
+          and {preview.not_shown} more {preview.not_shown === 1 ? 'instrument' : 'instruments'}{' '}
+          {applied ? 'imported' : 'to import'}, not listed here.
+        </p>
+      )}
+    </Card>
+  );
+}
+
+const periodOf = (entry) =>
+  entry.first
+    ? `${formatDate(entry.first)}${entry.last !== entry.first ? ` – ${formatDate(entry.last)}` : ''}`
+    : '—';
+
+/** One line of the file on a phone. */
+function EntryCard({ entry, showSource }) {
+  const action = ACTION_LABELS[entry.action] || ACTION_LABELS.ADD;
+  return (
+    <div className="row-card is-static">
+      <div className="row-card-top">
+        <div style={{ minWidth: 0 }}>
+          <div className="row-card-name">{entry.name}</div>
+          <div className="row-card-meta">
+            {entry.symbol}
+            {entry.first ? ` · ${periodOf(entry)}` : ''}
+            {showSource && entry.sources.length ? ` · ${entry.sources.join(', ')}` : ''}
+          </div>
+        </div>
+        <Badge tone={action.tone}>{action.text}</Badge>
+      </div>
+      {entry.note && !entry.problem && (
+        <div className="row-card-bottom faint">{entry.note}</div>
+      )}
+      {entry.problem ? (
+        <div className="row-card-bottom tone-negative">{entry.problem}</div>
+      ) : (
+        <div className="row-card-bottom">
+          <span className="faint">
+            {entry.trades} {entry.trades === 1 ? 'trade' : 'trades'}
+            {entry.buys > 0 && ` · ${quantity(entry.unitsIn)} in`}
+            {entry.sells > 0 && ` · ${quantity(entry.unitsOut)} out`}
+            {entry.duplicates > 0 && ` · ${entry.duplicates} on file`}
+            {entry.into ? ` · into ${entry.into}` : ''}
+          </span>
+          <span className="num" style={{ fontWeight: 560 }}>
+            {currency(entry.invested)}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The same line where there is room for columns. */
+function EntryRow({ entry, showSource }) {
+  const action = ACTION_LABELS[entry.action] || ACTION_LABELS.ADD;
+  return (
+    <tr>
+      <td>
+        <div style={{ fontWeight: 560 }}>{entry.name}</div>
+        <div className="faint">
+          {entry.symbol}
+          {entry.into ? ` · into ${entry.into}` : ''}
+        </div>
+        {entry.problem && (
+          <div className="tone-negative" style={{ marginTop: 4, maxWidth: '44ch' }}>
+            {entry.problem}
           </div>
         )}
+        {entry.note && !entry.problem && (
+          <div className="faint" style={{ marginTop: 4, maxWidth: '44ch' }}>
+            {entry.note}
+          </div>
+        )}
+      </td>
+      <td>
+        <Badge tone={action.tone}>{action.text}</Badge>
+      </td>
+      <td className="align-right">
+        <span className="num">{entry.trades || '—'}</span>
+        {entry.duplicates > 0 && <div className="faint">{entry.duplicates} on file</div>}
+      </td>
+      <td className="align-right num">{entry.buys > 0 ? quantity(entry.unitsIn) : '—'}</td>
+      <td className="align-right num">{entry.sells > 0 ? quantity(entry.unitsOut) : '—'}</td>
+      <td className="align-right num">{entry.invested ? currency(entry.invested) : '—'}</td>
+      <td className="faint" style={{ whiteSpace: 'nowrap' }}>
+        {periodOf(entry)}
+      </td>
+      {showSource && <td className="faint">{entry.sources.join(', ') || '—'}</td>}
+    </tr>
+  );
+}
+
+/** One uploaded file, and what the server made of it. */
+function FileReading({ detection }) {
+  const unsure = detection.needs_choice;
+  return (
+    <div className="row-card is-static">
+      <div className="row-card-top">
+        <div style={{ minWidth: 0 }}>
+          <div className="row-card-name">{detection.file}</div>
+          <div className="row-card-meta">
+            {unsure
+              ? detection.reason || 'We could not tell which report that file is.'
+              : `${detection.broker_label} ${detection.report_label.toLowerCase()}${
+                  detection.sheet ? ` · sheet “${detection.sheet}”` : ''
+                }`}
+          </div>
+        </div>
+        <Badge tone={unsure ? 'warning' : 'neutral'}>
+          {unsure ? 'Not recognised' : `${Math.round(detection.confidence * 100)}% match`}
+        </Badge>
       </div>
-    </Card>
+      {!unsure && (
+        <div className="chips" style={{ flexWrap: 'wrap', marginTop: 8 }}>
+          {Object.entries(detection.columns || {}).map(([field, header]) => (
+            <span className="chip" key={field} aria-disabled="true">
+              {FIELD_LABELS[field] || field} ← {header}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }

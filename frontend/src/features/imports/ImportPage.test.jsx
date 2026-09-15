@@ -3,12 +3,19 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { ImportPage } from './ImportPage';
-import { imports } from '../../api/endpoints';
+import { imports, users } from '../../api/endpoints';
 
-vi.mock('../../api/endpoints', () => ({ imports: { upload: vi.fn() } }));
-vi.mock('../auth/AuthContext', () => ({ useAuth: () => ({ isAdmin: false }) }));
+const auth = vi.hoisted(() => ({ isAdmin: false, isSuperAdmin: false, familyName: 'Sharma' }));
+
+vi.mock('../../api/endpoints', () => ({
+  imports: { upload: vi.fn() },
+  users: { list: vi.fn() },
+  families: { list: vi.fn() },
+}));
+vi.mock('../auth/AuthContext', () => ({ useAuth: () => auth }));
 
 const DETECTED = {
+  file: 'tradebook.csv',
   broker: 'ZERODHA',
   broker_label: 'Zerodha (Kite)',
   report: 'TRADEBOOK',
@@ -38,6 +45,7 @@ const PREVIEW = {
       units_in: '15.000000',
       units_out: '0.000000',
       invested: '23000.00',
+      sources: ['tradebook.csv'],
       first_date: '2024-02-05',
       last_date: '2024-03-05',
       problem: '',
@@ -54,12 +62,15 @@ const PREVIEW = {
       units_in: '0.000000',
       units_out: '5.000000',
       invested: '0.00',
+      sources: ['tradebook.csv'],
       first_date: null,
       last_date: null,
       problem: 'This file sells 5 units of TCS that were never bought in it.',
     },
   ],
-  row_problems: [{ row: 7, symbol: 'NIFTY24FEB', reason: 'FO is not an equity trade.' }],
+  row_problems: [
+    { row: 7, symbol: 'NIFTY24FEB', reason: 'FO is not an equity trade.', file: 'tradebook.csv' },
+  ],
   totals: {
     instruments: 2,
     new_holdings: 1,
@@ -75,6 +86,10 @@ const PREVIEW = {
 const file = (name = 'tradebook.csv') =>
   new File(['symbol,quantity\nINFY,10\n'], name, { type: 'text/csv' });
 
+/** Phone cards and the wide-screen table both render under jsdom. */
+const shown = (matcher) => screen.getAllByText(matcher);
+const missing = (matcher) => screen.queryAllByText(matcher);
+
 const renderPage = () =>
   render(
     <MemoryRouter>
@@ -82,30 +97,33 @@ const renderPage = () =>
     </MemoryRouter>,
   );
 
-const upload = async () => {
+const upload = async (chosen = file()) => {
   renderPage();
-  await userEvent.upload(screen.getByLabelText(/tradebook/i), file());
+  await userEvent.upload(screen.getByLabelText(/tradebooks/i), chosen);
 };
 
 describe('ImportPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    imports.upload.mockResolvedValue({ detection: DETECTED, preview: PREVIEW });
+    auth.isAdmin = false;
+    imports.upload.mockResolvedValue({ detections: [DETECTED], preview: PREVIEW });
+    users.list.mockResolvedValue({ results: [{ id: 7, display_name: 'Bhavna', is_active: true }] });
   });
 
   it('previews the file on choosing it, without importing anything', async () => {
     await upload();
 
-    await screen.findByText('Zerodha (Kite)');
+    await screen.findByText('tradebook.csv');
     expect(imports.upload).toHaveBeenCalledTimes(1);
     expect(imports.upload.mock.calls[0][1]).not.toMatchObject({ confirm: true });
 
-    expect(screen.getByText('Infosys')).toBeInTheDocument();
-    expect(screen.getByText('New holding')).toBeInTheDocument();
-    // The instrument whose sales have no purchases is shown as skipped, with why.
-    expect(screen.getByText('Skipped')).toBeInTheDocument();
-    expect(screen.getByText(/never bought in it/)).toBeInTheDocument();
-    expect(screen.getByText(/not an equity trade/)).toBeInTheDocument();
+    expect(shown('Infosys').length).toBeGreaterThan(0);
+    expect(shown('New holding').length).toBeGreaterThan(0);
+    // The instrument whose sales have no purchases is shown as blocked, with why.
+    expect(shown('Blocked').length).toBeGreaterThan(0);
+    expect(shown(/never bought in it/).length).toBeGreaterThan(0);
+    // ...and a row the parser refused is in the same list, not hidden elsewhere.
+    expect(shown(/not an equity trade/).length).toBeGreaterThan(0);
   });
 
   it('imports only when the button is pressed, and says what it did', async () => {
@@ -113,7 +131,7 @@ describe('ImportPage', () => {
     const button = await screen.findByRole('button', { name: /import 2 trades/i });
 
     imports.upload.mockResolvedValue({
-      detection: DETECTED,
+      detections: [DETECTED],
       preview: PREVIEW,
       applied: { trades_added: 2, holdings_created: 1, holdings_updated: 0, created: [], updated: [] },
     });
@@ -124,29 +142,79 @@ describe('ImportPage', () => {
     expect(await screen.findByText(/Imported 2 trades/)).toBeInTheDocument();
   });
 
+  it('filters the lines down to one kind, and searches them', async () => {
+    await upload();
+    await screen.findByText('tradebook.csv');
+
+    await userEvent.click(screen.getByRole('button', { name: /^blocked/i }));
+    expect(missing('Infosys')).toHaveLength(0);
+    expect(shown('TCS').length).toBeGreaterThan(0);
+
+    await userEvent.click(screen.getByRole('button', { name: /^all/i }));
+    await userEvent.type(screen.getByLabelText(/search this file/i), 'infy');
+    expect(shown('Infosys').length).toBeGreaterThan(0);
+    expect(missing(/never bought in it/)).toHaveLength(0);
+  });
+
+  it('reads several files as one batch and says which file a line came from', async () => {
+    imports.upload.mockResolvedValue({
+      detections: [DETECTED, { ...DETECTED, file: 'q2.csv' }],
+      preview: {
+        ...PREVIEW,
+        groups: [{ ...PREVIEW.groups[0], sources: ['tradebook.csv', 'q2.csv'] }],
+        row_problems: [],
+      },
+    });
+    await upload([file(), file('q2.csv')]);
+
+    await screen.findByText('2 files');
+    expect(imports.upload.mock.calls[0][0]).toHaveLength(2);
+    expect(shown(/q2\.csv/).length).toBeGreaterThan(0);
+    // One of several files can be looked at on its own.
+    expect(screen.getByLabelText(/which file/i)).toBeInTheDocument();
+  });
+
   it('asks which broker it is rather than guessing', async () => {
     imports.upload.mockResolvedValue({
-      detection: {
-        ...DETECTED,
-        broker: null,
-        broker_label: null,
-        needs_choice: true,
-        reason: 'The columns in that file only partly match a report we know.',
-      },
+      detections: [
+        {
+          ...DETECTED,
+          broker: null,
+          broker_label: null,
+          needs_choice: true,
+          reason: 'The columns in that file only partly match a report we know.',
+        },
+      ],
     });
     await upload();
 
-    expect(await screen.findByText(/only partly match/)).toBeInTheDocument();
+    expect(await screen.findByText('Not recognised')).toBeInTheDocument();
+    expect(shown(/only partly match/).length).toBeGreaterThan(0);
     // No preview and no import button until the user says what the file is.
     expect(screen.queryByRole('button', { name: /^import/i })).not.toBeInTheDocument();
 
-    imports.upload.mockResolvedValue({ detection: DETECTED, preview: PREVIEW });
+    imports.upload.mockResolvedValue({ detections: [DETECTED], preview: PREVIEW });
     await userEvent.selectOptions(screen.getByLabelText(/read it as/i), 'UPSTOX');
     await userEvent.click(screen.getByRole('button', { name: /read the file/i }));
 
     await waitFor(() => expect(imports.upload).toHaveBeenCalledTimes(2));
     expect(imports.upload.mock.calls[1][1]).toMatchObject({ broker: 'UPSTOX' });
     expect(await screen.findByRole('button', { name: /import 2 trades/i })).toBeInTheDocument();
+  });
+
+  it('reads the file again when an admin changes whose portfolio it lands in', async () => {
+    // Otherwise one person's preview sits above another person's import.
+    auth.isAdmin = true;
+    await upload();
+    await screen.findByText('tradebook.csv');
+
+    const picker = await screen.findByLabelText(/import into/i);
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    await userEvent.selectOptions(picker, '7');
+
+    await waitFor(() => expect(imports.upload).toHaveBeenCalledTimes(2));
+    expect(imports.upload.mock.calls[1][1]).toMatchObject({ owner: '7' });
+    expect(imports.upload.mock.calls[1][1].confirm).toBeUndefined();
   });
 
   it('shows what the server says about a file it cannot read', async () => {

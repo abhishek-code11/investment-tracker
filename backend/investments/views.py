@@ -1,8 +1,10 @@
 from datetime import date
 from decimal import Decimal
+import logging
 
 from django.db import transaction as db_transaction
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from django.http import Http404
@@ -15,11 +17,12 @@ from accounts.permissions import IsAdminRole
 from accounts.scoping import visible_users
 from config.params import date_param, int_param
 
-from . import brokers, churn, importing, ledger, metrics, prices, reports, sip
+from . import brokers, churn, importing, ledger, metrics, notifications, prices, reports, sip
 from .models import (
     Category,
     Investment,
     InvestmentMode,
+    NoticeState,
     Security,
     SecurityKind,
     Status,
@@ -68,6 +71,13 @@ def _owner_filter(request):
     """The `owner` query parameter, honoured only for admins."""
     owner = int_param(request.query_params, "owner")
     return owner if owner and request.user.is_admin else None
+
+
+logger = logging.getLogger(__name__)
+
+#: Typed back before an irreversible sweep. One deliberate word is the whole
+#: difference between "clear this out" and a misfired click.
+ERASE_WORD = "DELETE"
 
 
 def _family_filter(request):
@@ -171,6 +181,64 @@ class InvestmentViewSet(viewsets.ModelViewSet):
             )
         investment.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=False, methods=["post"], url_path="delete")
+    @db_transaction.atomic
+    def erase(self, request):
+        """Delete holdings: the chosen ones, or every one in scope.
+
+        `destroy` refuses an investment that has realised money, because at
+        that point deleting it is usually a mistake and closing it was meant.
+        This is the other intent said out loud - erasing records on purpose -
+        so it takes the sales and their booked gains with it. The UI says so
+        before it asks, and `all` additionally has to be spelled out.
+
+        Authorisation is the scoping helper and nothing else: `owner` narrows
+        what the caller could already see and can never widen it, so a member
+        naming somebody else's id erases nothing rather than somebody else's
+        portfolio.
+        """
+        scope = reports.visible_investments(request.user, int_param(request.data, "owner"))
+
+        ids = request.data.get("ids")
+        if str(request.data.get("all", "")).lower() in {"1", "true", "yes", "on"}:
+            if str(request.data.get("confirm", "")).strip().upper() != ERASE_WORD:
+                raise ValidationError({"confirm": [f"Type {ERASE_WORD} to erase everything."]})
+        elif ids:
+            if not isinstance(ids, list):
+                raise ValidationError({"ids": ["Send a list of investment ids."]})
+            try:
+                ids = [int(value) for value in ids]
+            except (TypeError, ValueError):
+                raise ValidationError({"ids": ["Investment ids must be whole numbers."]})
+            scope = scope.filter(pk__in=ids)
+        else:
+            raise ValidationError({"ids": ["Choose what to delete."]})
+
+        names = list(scope.values_list("name", flat=True))
+        if not names:
+            return Response({"investments": 0, "transactions": 0, "names": []})
+
+        # `Transaction.source_lot` PROTECTs the purchase a sale came out of, so
+        # that link goes before the rows can.
+        Transaction.objects.filter(investment__in=scope).update(source_lot=None)
+        _, per_model = scope.delete()
+
+        # No audit table in this app, so the log is the record of who erased
+        # what - the rows themselves are gone.
+        logger.warning(
+            "%s erased %d investment(s): %s",
+            request.user.username,
+            per_model.get("investments.Investment", 0),
+            ", ".join(names[:20]) + (" ..." if len(names) > 20 else ""),
+        )
+        return Response(
+            {
+                "investments": per_model.get("investments.Investment", 0),
+                "transactions": per_model.get("investments.Transaction", 0),
+                "names": names[:20],
+            }
+        )
 
     def _sync_opened_on(self, investment):
         ledger.sync_opened_on(investment)
@@ -767,14 +835,87 @@ class HistoryReportView(APIView):
         )
 
 
+class NotificationView(APIView):
+    """What the portfolio currently warrants telling somebody, and its state.
+
+    The notices are worked out from the ledger on every call rather than stored
+    (`investments.notifications` says why); what is stored is only whether this
+    reader has seen each one or put it away. Scoped like every other read, so a
+    member's bell carries their own holdings and an admin's carries the
+    family's - and because the state is per user, two admins looking at the
+    same family each keep their own.
+    """
+
+    #: A notice nobody generated is not a notice. Marking is limited to keys
+    #: that came out of this same computation, so a stray client cannot fill the
+    #: table with rows that mean nothing.
+    def _build(self, request):
+        investments = list(
+            reports.loaded(reports.visible_investments(request.user, *_scope(request)))
+        )
+        pairs = reports.summarise_all(investments)
+        return notifications.build(pairs, show_owner=request.user.is_admin)
+
+    def _payload(self, request, notices):
+        states = {
+            state.key: state
+            for state in NoticeState.objects.filter(
+                user=request.user, key__in=[notice["key"] for notice in notices]
+            )
+        }
+        shown, unread = [], 0
+        for notice in notices:
+            state = states.get(notice["key"])
+            if state is not None and state.dismissed_at is not None:
+                continue
+            seen = state is not None and state.seen_at is not None
+            unread += 0 if seen else 1
+            shown.append({**notice, "seen": seen})
+        return {"notices": shown, "unread": unread, "kinds": notifications.kinds()}
+
+    def get(self, request):
+        return Response(self._payload(request, self._build(request)))
+
+    def post(self, request):
+        """Mark notices seen, or put them away. Returns the refreshed list."""
+        action = str(request.data.get("action") or "").lower()
+        if action not in {"seen", "dismiss"}:
+            raise ValidationError({"action": ["Must be 'seen' or 'dismiss'."]})
+
+        notices = self._build(request)
+        live = {notice["key"] for notice in notices}
+        if request.data.get("all"):
+            keys = live
+        else:
+            asked = request.data.get("keys") or []
+            if not isinstance(asked, list):
+                raise ValidationError({"keys": ["Send a list of notice keys."]})
+            keys = {str(key) for key in asked} & live
+
+        field = "seen_at" if action == "seen" else "dismissed_at"
+        now = timezone.now()
+        # ponytail: one upsert per key. Bounded by the number of live notices
+        # (tens), so a bulk upsert would be more code for no measurable gain.
+        for key in sorted(keys):
+            NoticeState.objects.update_or_create(
+                user=request.user, key=key, defaults={field: now}
+            )
+        return Response(self._payload(request, notices))
+
+
 class ImportView(APIView):
-    """Import a broker's own tradebook.
+    """Import a broker's own tradebooks.
 
     One endpoint does the preview and the commit, because two endpoints could
-    disagree: the same upload is read, detected, parsed and reconciled the same
-    way both times, and `confirm` is the only difference between showing what
-    would happen and doing it. Nothing is stored between the two calls, so there
-    is no half-finished import to clean up if the user walks away.
+    disagree: the same uploads are read, detected, parsed and reconciled the
+    same way both times, and `confirm` is the only difference between showing
+    what would happen and doing it. Nothing is stored between the two calls, so
+    there is no half-finished import to clean up if the user walks away.
+
+    Several files reconcile as **one batch** rather than one after another. A
+    year's trading is exported a quarter at a time, and a sale in one file is
+    routinely paid for by a purchase in another; planning them together is what
+    lets that sale find its lot instead of being refused for a missing cost.
     """
 
     throttle_scope = "write"
@@ -782,28 +923,53 @@ class ImportView(APIView):
     #: A tradebook is a few hundred kilobytes; anything past this is not one.
     MAX_BYTES = 5 * 1024 * 1024
 
+    #: Enough for a few years exported a quarter at a time.
+    MAX_FILES = 12
+
     def post(self, request):
-        upload = request.FILES.get("file")
-        if upload is None:
+        uploads = request.FILES.getlist("file")
+        if not uploads:
             raise ValidationError({"file": ["Choose a tradebook file to import."]})
-        if upload.size > self.MAX_BYTES:
-            raise ValidationError({"file": ["That file is larger than 5 MB."]})
+        if len(uploads) > self.MAX_FILES:
+            raise ValidationError(
+                {"file": [f"That is more than {self.MAX_FILES} files at once."]}
+            )
+        too_big = next((item for item in uploads if item.size > self.MAX_BYTES), None)
+        if too_big is not None:
+            raise ValidationError({"file": [f"{too_big.name} is larger than 5 MB."]})
 
         owner = self._owner(request)
-        try:
-            sheets = brokers.read(upload)
-        except brokers.ImportProblem as problem:
-            raise ValidationError({"file": [str(problem)]})
+        forced = (request.data.get("broker") or "").upper()
 
-        detection = brokers.detect(sheets, forced_broker=(request.data.get("broker") or "").upper())
-        payload = {"detection": self._detected(detection, sheets), "owner_id": owner.id}
+        readings = []
+        for upload in uploads:
+            try:
+                sheets = brokers.read(upload)
+            except brokers.ImportProblem as problem:
+                raise ValidationError({"file": [f"{upload.name}: {problem}"]})
+            readings.append((upload, sheets, brokers.detect(sheets, forced_broker=forced)))
+
+        payload = {
+            "detections": [
+                self._detected(detection, sheets, upload.name)
+                for upload, sheets, detection in readings
+            ],
+            "owner_id": owner.id,
+        }
 
         # Not confident is not an error: the file is fine, we just will not
-        # guess whose it is. The client asks, and sends `broker` next time.
-        if not detection.is_confident:
+        # guess whose it is. The client asks, and sends `broker` next time. One
+        # unreadable file holds up the batch rather than being quietly dropped
+        # from a preview that would then read as "this is everything".
+        if any(not detection.is_confident for _, _, detection in readings):
             return Response(payload)
 
-        trades, row_problems = brokers.parse(sheets, detection)
+        trades, row_problems = [], []
+        for upload, sheets, detection in readings:
+            parsed, problems = brokers.parse(sheets, detection, source=upload.name)
+            trades.extend(parsed)
+            row_problems.extend(problems)
+
         groups = importing.plan(
             trades,
             owner=owner,
@@ -812,12 +978,7 @@ class ImportView(APIView):
         payload["preview"] = importing.summarise(groups, row_problems)
 
         if str(request.data.get("confirm", "")).lower() in {"1", "true", "yes", "on"}:
-            payload["applied"] = importing.apply(
-                groups,
-                owner=owner,
-                user=request.user,
-                broker_label=detection.spec.broker_label,
-            )
+            payload["applied"] = importing.apply(groups, owner=owner, user=request.user)
         return Response(payload)
 
     def _owner(self, request):
@@ -835,7 +996,7 @@ class ImportView(APIView):
             raise ValidationError({"owner": ["Unknown or inactive user."]})
         return owner
 
-    def _detected(self, detection, sheets):
+    def _detected(self, detection, sheets, filename=""):
         """What was recognised, in the file's own words.
 
         The columns are reported back by their real headings: the user is being
@@ -849,6 +1010,7 @@ class ImportView(APIView):
 
         spec = detection.spec
         return {
+            "file": filename,
             "broker": spec.broker if spec else None,
             "broker_label": spec.broker_label if spec else None,
             "report": spec.report if spec else None,

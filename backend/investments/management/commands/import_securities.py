@@ -5,6 +5,7 @@ Three sources, all free and key-less:
     equity   NSE equity list      symbol, company name, ISIN
     etf      NSE ETF list         symbol, fund name, ISIN  (gold ETFs live here)
     mf       AMFI scheme list     scheme code, scheme name, ISIN, fund house
+    bse      BSE scrip list       BSE scrip code, matched onto the above by ISIN
 
 Mirroring them locally means "type Infosys" or "type Parag Parikh" is one
 indexed query against our own database instead of an outbound call on every
@@ -12,8 +13,9 @@ keystroke, and the same record supplies the identifier the price feed needs.
 
 Reference data, so re-running is safe and expected.
 
-    manage.py import_securities                 # all three
+    manage.py import_securities                 # all four
     manage.py import_securities --only mf       # just fund schemes
+    manage.py import_securities --only bse      # just the BSE scrip codes
     manage.py import_securities --dry-run
 """
 
@@ -47,6 +49,15 @@ NSE_ETF_FALLBACK = "https://archives.nseindia.com/content/equities/eq_etfseclist
 # valid certificate. Swap this back to AMFI directly if their chain is fixed.
 AMFI_SCHEME_LIST = "https://api.mfapi.in/mf"
 
+# BSE's own list of active equities. We want one column from it: the scrip code.
+# An Upstox tradebook writes that number where a ticker belongs, so without this
+# mapping those trades cannot be priced and will not reconcile against a file
+# from any other broker.
+BSE_SCRIP_LIST = (
+    "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w"
+    "?Group=&Scripcode=&industry=&segment=Equity&status=Active"
+)
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -63,8 +74,10 @@ def _pick(row, *names):
     return ""
 
 
-def fetch(url, *, as_json=False):
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+def fetch(url, *, as_json=False, headers=None):
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "*/*", **(headers or {})}
+    )
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
         payload = response.read()
     if as_json:
@@ -78,10 +91,10 @@ def fetch(url, *, as_json=False):
     raise CommandError(f"Could not decode the file at {url}.")
 
 
-def fetch_first(urls, *, as_json=False, on_error=None):
+def fetch_first(urls, *, as_json=False, on_error=None, headers=None):
     for url in urls:
         try:
-            return fetch(url, as_json=as_json)
+            return fetch(url, as_json=as_json, headers=headers)
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError) as exc:
             if on_error:
                 on_error(url, exc)
@@ -91,7 +104,8 @@ def fetch_first(urls, *, as_json=False, on_error=None):
 class Command(BaseCommand):
     help = "Refresh the equity, ETF and mutual fund lookup tables."
 
-    SOURCES = ("equity", "etf", "mf")
+    #: `bse` runs last: it matches on the ISINs the first two put there.
+    SOURCES = ("equity", "etf", "mf", "bse")
 
     def add_arguments(self, parser):
         parser.add_argument("--only", choices=self.SOURCES, help="Import a single source.")
@@ -193,6 +207,54 @@ class Command(BaseCommand):
                 }
         return self._store("mf", SecurityKind.MF_SCHEME, parsed)
 
+    def _import_bse(self, local_file=None):
+        """Annotate the listings we already have with their BSE scrip code.
+
+        Deliberately not a fourth set of rows. A BSE listing of Infosys is the
+        same company as the NSE one, and a second row would only double every
+        name in the search dropdown; the NSE row is also the one that prices.
+        So this adds a column to what is there, matched on ISIN, and creates
+        nothing.
+        """
+        if local_file:
+            rows = json.loads(Path(local_file).read_text(encoding="utf-8"))
+        else:
+            self.stdout.write(f"Downloading {BSE_SCRIP_LIST}")
+            rows = fetch_first(
+                [BSE_SCRIP_LIST],
+                as_json=True,
+                # Without a Referer, BSE answers 200 with a block page rather than
+                # its data, which reads as success right up until the JSON fails.
+                headers={"Referer": "https://www.bseindia.com/"},
+                on_error=lambda url, exc: self.stderr.write(self.style.WARNING(f"  failed: {exc}")),
+            )
+        if not rows:
+            self.stderr.write(self.style.WARNING("Could not load the BSE scrip list."))
+            return False
+
+        by_isin = {}
+        for row in rows:
+            isin = str(row.get("ISIN_NUMBER") or "").strip().upper()
+            code = str(row.get("SCRIP_CD") or "").strip()
+            if isin and code:
+                by_isin.setdefault(isin, code[:8])
+
+        self.stdout.write(f"  bse: read {len(by_isin)} scrip codes")
+        if self.dry_run:
+            for isin in list(by_isin)[:3]:
+                self.stdout.write(f"    {isin}: {by_isin[isin]}")
+            return True
+
+        changed = []
+        for security in Security.objects.exclude(isin="").only("id", "isin", "bse_code"):
+            code = by_isin.get(security.isin.upper(), "")
+            if code and security.bse_code != code:
+                security.bse_code = code
+                changed.append(security)
+        Security.objects.bulk_update(changed, ["bse_code"], batch_size=500)
+        self.stdout.write(self.style.SUCCESS(f"  bse: {len(changed)} listings given a scrip code"))
+        return True
+
     # --- shared -----------------------------------------------------------
 
     def _read(self, local_file, urls, label):
@@ -279,6 +341,26 @@ class Command(BaseCommand):
             (s.symbol, s.kind): s
             for s in Security.objects.filter(kind__in=[SecurityKind.EQUITY, SecurityKind.ETF])
         }
+
+        # A holding imported from an Upstox tradebook carries the BSE scrip code
+        # where its ticker belongs, which prices nothing. Only an all-digit symbol
+        # is rewritten, so this can never overwrite a ticker somebody typed.
+        by_code = {
+            s.bse_code: s
+            for s in Security.objects.filter(kind=SecurityKind.EQUITY).exclude(bse_code="")
+        }
+        coded = []
+        for detail in StockDetail.objects.filter(isin=""):
+            if not detail.symbol.strip().isdigit():
+                continue
+            match = by_code.get(detail.symbol.strip())
+            if match and match.isin:
+                detail.isin = match.isin
+                detail.symbol = match.symbol[:32]
+                coded.append(detail)
+        if coded:
+            StockDetail.objects.bulk_update(coded, ["isin", "symbol"], batch_size=200)
+            filled += len(coded)
 
         stocks = []
         for detail in StockDetail.objects.filter(isin=""):
