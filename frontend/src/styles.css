@@ -1246,6 +1246,22 @@ fieldset {
   border-left-color: var(--accent);
 }
 
+/* Amounts arrive as decimal strings and are formatted here, like everywhere
+   else - never baked into a sentence by the server. */
+.notice-figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+  font-size: var(--text-label);
+}
+
+.notice-figure-label {
+  display: block;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
 .notice-kind {
   font-size: var(--text-micro);
   font-weight: var(--weight-bold);
@@ -1815,4 +1831,53 @@ dl {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Opening purchase, asked for on an instrument the tradebook cannot account for.
+   Sits inside a preview row, so it borrows the row's padding and only adds the
+   rule above itself. */
+.opening-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.opening-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.opening-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.opening-form input {
+  min-width: 0;
+  width: 11ch;
+}
+
+.opening-form input[type='date'] {
+  width: 16ch;
+}
+
+@media (max-width: 560px) {
+  .opening-form,
+  .opening-fields {
+    width: 100%;
+  }
+  .opening-form label {
+    flex: 1 1 8rem;
+  }
+  .opening-form input,
+  .opening-form input[type='date'] {
+    width: 100%;
+  }
 }

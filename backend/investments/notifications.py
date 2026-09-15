@@ -68,7 +68,14 @@ KIND_LABELS = {
 }
 
 
-def _notice(kind, key, tone, title, detail, *, investment=None, on=None):
+def _notice(kind, key, tone, title, detail, *, investment=None, on=None, figures=()):
+    """One notice.
+
+    Amounts travel as `figures` - label plus a decimal string - and never
+    inside `title` or `detail`. Money is rendered by `utils/format.js`, so a
+    sentence with a number baked into it server-side is a number the client
+    cannot group, localise, or show in the currency it shows everywhere else.
+    """
     return {
         "key": key,
         "kind": kind,
@@ -76,6 +83,7 @@ def _notice(kind, key, tone, title, detail, *, investment=None, on=None):
         "tone": tone,
         "title": title,
         "detail": detail,
+        "figures": list(figures),
         "priority": PRIORITY[kind],
         "investment_id": investment.id if investment is not None else None,
         "owner_name": (
@@ -85,6 +93,10 @@ def _notice(kind, key, tone, title, detail, *, investment=None, on=None):
         ),
         "on": on,
     }
+
+
+def _figure(label, value):
+    return {"label": label, "value": metrics.money(value)}
 
 
 def _owner_suffix(investment, show_owner):
@@ -108,8 +120,12 @@ def _movers(pairs, show_owner):
         if change is None:
             continue
 
-        days = summary["holding_period"]["days"] if summary["holding_period"] else None
-        label = summary["holding_period"]["label"] if summary["holding_period"] else ""
+        period = summary["holding_period"] or {}
+        days, label = period.get("days"), period.get("label", "")
+        figures = [
+            _figure("Invested", summary["invested"]),
+            _figure("Worth now", summary["current_value"]),
+        ]
 
         if change >= QUICK_GAIN_PCT and days is not None and days <= QUICK_GAIN_DAYS:
             yield _notice(
@@ -117,10 +133,10 @@ def _movers(pairs, show_owner):
                 f"QUICK_GAIN:{investment.id}",
                 "positive",
                 f"{investment.name} is up {change}% in {label}",
-                f"Worth {metrics.money(summary['current_value'])} now against "
-                f"{metrics.money(summary['invested'])} put in. Gains on a holding this "
-                f"young are taxed as short-term{_owner_suffix(investment, show_owner)}.",
+                "A gain on a holding this young is taxed as short-term if it is "
+                f"realised now{_owner_suffix(investment, show_owner)}.",
                 investment=investment,
+                figures=figures,
             )
         elif change <= SHARP_DROP_PCT:
             yield _notice(
@@ -128,16 +144,15 @@ def _movers(pairs, show_owner):
                 f"SHARP_DROP:{investment.id}",
                 "warning",
                 f"{investment.name} is down {abs(change)}%",
-                f"{metrics.money(summary['invested'])} invested is worth "
-                f"{metrics.money(summary['current_value'])} after {label}"
-                f"{_owner_suffix(investment, show_owner)}.",
+                f"Held {label}{_owner_suffix(investment, show_owner)}.",
                 investment=investment,
+                figures=figures,
             )
 
 
 def _maturing(pairs, as_of, show_owner):
     """Deposits coming up to maturity, which need a decision before they roll."""
-    for investment, _summary in pairs:
+    for investment, summary in pairs:
         if investment.status != Status.ACTIVE or investment.category != Category.FIXED_DEPOSIT:
             continue
         detail = getattr(investment, "fixed_deposit_detail", None)
@@ -151,10 +166,11 @@ def _maturing(pairs, as_of, show_owner):
             f"MATURING:{investment.id}",
             "info",
             f"{investment.name} matures in {days} {'day' if days == 1 else 'days'}",
-            f"{detail.institution} · {detail.interest_rate}% · matures "
+            f"{detail.institution} · {detail.interest_rate}% · "
             f"{detail.maturity_date:%d %b %Y}{_owner_suffix(investment, show_owner)}.",
             investment=investment,
             on=detail.maturity_date,
+            figures=[_figure("Value at maturity", summary["current_value"])],
         )
 
 
@@ -173,8 +189,8 @@ def _sip_due(pairs, as_of, show_owner):
             f"SIP_DUE:{investment.id}:{max(due):%Y-%m-%d}",
             "info",
             f"{len(due)} SIP {'instalment' if len(due) == 1 else 'instalments'} due on {investment.name}",
-            f"The earliest fell due {min(due):%d %b %Y}. Recording them prices each at the "
-            f"NAV published on its own date{_owner_suffix(investment, show_owner)}.",
+            f"The earliest fell due {min(due):%d %b %Y}. Recording them prices each at the NAV "
+            f"published on its own date{_owner_suffix(investment, show_owner)}.",
             investment=investment,
             on=min(due),
         )
@@ -184,19 +200,18 @@ def _tax_timing(report):
     """Gaining lots a short wait away from the lower long-term rate."""
     for row in report["hold_a_little_longer"]:
         saved = row["tax_saved_by_waiting"]
-        worth = (
-            f" Waiting would save about {metrics.money(saved)} in tax."
-            if saved is not None and saved > 0
-            else " The rate on the gain drops once it turns long-term."
-        )
+        figures = [_figure("Unrealised gain", row["unrealised_gain"])]
+        if saved is not None and saved > 0:
+            figures.append(_figure("Tax saved by waiting", saved))
         yield _notice(
             "TAX_TIMING",
             f"TAX_TIMING:{row['lot_id']}",
             "warning",
             f"{row['name']}: {row['days_to_long_term']} days to long-term",
-            f"{metrics.units_text(row['units'])} units bought {row['purchased_on']:%d %b %Y}, "
-            f"up {metrics.money(row['unrealised_gain'])}.{worth}",
+            f"{metrics.units_text(row['units'])} units bought {row['purchased_on']:%d %b %Y}. "
+            "The rate on the gain drops once the lot turns long-term.",
             on=row["purchased_on"],
+            figures=figures,
         )
 
 
@@ -207,15 +222,18 @@ def _ltcg_headroom(report):
     if remaining <= 0 or not report["free_to_sell"]:
         return
     year = report["financial_year"]
+    lots = len(report["free_to_sell"])
     yield _notice(
         "LTCG_HEADROOM",
         f"LTCG_HEADROOM:{year['label']}",
         "info",
-        f"{metrics.money(remaining)} of long-term allowance unused",
-        f"Long-term equity gains up to {metrics.money(realised['ltcg_exemption_limit'])} are "
-        f"exempt in {year['label']}, and the allowance does not carry forward. You hold "
-        f"{len(report['free_to_sell'])} long-term "
-        f"{'lot' if len(report['free_to_sell']) == 1 else 'lots'} showing a gain.",
+        f"Long-term gain allowance part-used in {year['label']}",
+        f"The annual exemption on long-term equity gains does not carry forward, and you hold "
+        f"{lots} long-term {'lot' if lots == 1 else 'lots'} showing a gain.",
+        figures=[
+            _figure("Still exempt", remaining),
+            _figure("Annual limit", realised["ltcg_exemption_limit"]),
+        ],
     )
 
 
@@ -227,8 +245,9 @@ def _concentration(report):
             f"CONCENTRATION:{row['investment_id']}",
             "warning",
             f"{row['name']} is {row['weight_pct']}% of the portfolio",
-            f"Worth {metrics.money(row['value'])}. Anything above "
-            f"{report['concentration']['limit_pct']}% is worth a second look.",
+            f"Anything above {report['concentration']['limit_pct']}% of the total is worth a "
+            "second look.",
+            figures=[_figure("Value", row["value"])],
         )
 
 
@@ -236,17 +255,17 @@ def _stale(report):
     """Prices old enough to make any decision taken on them guesswork."""
     for row in report["stale_prices"]:
         age = (
-            "no price has been recorded yet"
+            "No price has been recorded yet"
             if row["days_old"] is None
-            else f"the last price is {row['days_old']} days old"
+            else f"The last price is {row['days_old']} days old"
         )
         yield _notice(
             "STALE_PRICE",
             f"STALE_PRICE:{row['investment_id']}",
             "info",
             f"{row['name']} needs a price",
-            f"Its value {age}, so its gain is only as good as that."
-            " Refresh it, or mark a price by hand.",
+            f"{age}, so its value and its gain are only as good as that. Refresh it, or mark a "
+            "price by hand.",
         )
 
 

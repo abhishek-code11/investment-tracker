@@ -15,7 +15,11 @@ const notice = (overrides = {}) => ({
   kind_label: 'Quick gain',
   tone: 'positive',
   title: 'Infosys is up 40.00% in 1 month',
-  detail: 'Worth ₹14,000 now against ₹10,000 put in.',
+  detail: 'A gain on a holding this young is taxed as short-term if it is realised now.',
+  figures: [
+    { label: 'Invested', value: '10000.00' },
+    { label: 'Worth now', value: '14000.00' },
+  ],
   priority: 40,
   investment_id: 1,
   owner_name: 'alice',
@@ -33,7 +37,8 @@ const FEED = {
       kind_label: 'Maturing',
       tone: 'info',
       title: 'HDFC 5 year FD matures in 12 days',
-      detail: 'HDFC Bank · 7.1%',
+      detail: 'HDFC Bank · 7.1% · 27 Sep 2026.',
+      figures: [{ label: 'Value at maturity', value: '212000.00' }],
       priority: 20,
       investment_id: 2,
     }),
@@ -68,6 +73,8 @@ describe('NotificationsBell', () => {
     await userEvent.click(bell);
     expect(panel().getByText(/up 40.00%/)).toBeInTheDocument();
     expect(panel().getByText(/matures in 12 days/)).toBeInTheDocument();
+    // Amounts are formatted here, from the decimal strings the server sends.
+    expect(panel().getByText('₹14,000')).toBeInTheDocument();
 
     // Opening a bell is reading it.
     await waitFor(() => expect(notifications.mark).toHaveBeenCalledWith({ action: 'seen', all: true }));

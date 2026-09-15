@@ -5,6 +5,7 @@ import { useResource } from '../../hooks/useResource';
 import { Button, StatePanel } from '../../components/Ui';
 import { Modal } from '../../components/Modal';
 import { BellIcon } from '../../components/Icons';
+import { currency } from '../../utils/format';
 
 /**
  * The bell, and what is behind it.
@@ -145,6 +146,16 @@ function Notice({ notice, onOpen, onDismiss }) {
             )}
           </div>
           <div className="row-card-meta">{notice.detail}</div>
+          {notice.figures?.length > 0 && (
+            <div className="notice-figures">
+              {notice.figures.map((figure) => (
+                <span key={figure.label}>
+                  <span className="notice-figure-label">{figure.label}</span>
+                  <span className="num">{currency(figure.value)}</span>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
         <Button variant="ghost" size="sm" onClick={onDismiss} aria-label={`Dismiss: ${notice.title}`}>
           Clear
