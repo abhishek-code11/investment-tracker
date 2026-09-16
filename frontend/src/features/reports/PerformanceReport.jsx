@@ -105,6 +105,20 @@ export function PerformanceReport({ owner, family }) {
     return [...filtered].sort(comparators[sort]);
   }, [data, byLot, bucket, category, sort]);
 
+  // Subtotals for whatever the user has filtered to. The server cannot supply
+  // these without a round trip per dropdown change, so it ships each row's cash
+  // flows and its own formulas are re-applied here - see utils/returns.js. With
+  // no filter set the result equals the server's own portfolio figure, and that
+  // equality is what keeps the exception honest.
+  //
+  // Above the early returns below, and it has to stay there: the first render
+  // has no data and bails out, so a hook placed after that point runs on the
+  // second render and not the first, which React refuses outright.
+  const group = useMemo(
+    () => groupReturns(rows, { asOf: data?.as_of, floorDays: data?.annualise_floor_days }),
+    [rows, data?.as_of, data?.annualise_floor_days],
+  );
+
   if (status === 'loading' && !data) return <Skeleton count={4} height={110} />;
   if (status === 'error') {
     return <StatePanel state="error" title="We couldn't load this report" message={error?.message} retry={reload} />;
@@ -118,15 +132,6 @@ export function PerformanceReport({ owner, family }) {
   const basisMeta = (data.return_bases || []).find((item) => item.key === basis);
   const basisLabel = basisMeta?.label || 'Return';
 
-  // Subtotals for whatever the user has filtered to. The server cannot supply
-  // these without a round trip per dropdown change, so it ships each row's cash
-  // flows and its own formulas are re-applied here - see utils/returns.js. With
-  // no filter set the result equals the server's own portfolio figure, and that
-  // equality is what keeps the exception honest.
-  const group = useMemo(
-    () => groupReturns(rows, { asOf: data.as_of, floorDays: data.annualise_floor_days }),
-    [rows, data.as_of, data.annualise_floor_days],
-  );
   const { invested, value, gain } = group;
   const groupReturn = group[basis];
 
