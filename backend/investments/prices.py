@@ -28,9 +28,11 @@ database work crosses a thread boundary.
 import json
 import logging
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -102,6 +104,47 @@ SUPPORTED_CATEGORIES = frozenset(
 
 class PriceUnavailable(Exception):
     """No usable quote. The message is safe to show a user."""
+
+
+@lru_cache(maxsize=2)
+def _context(relaxed):
+    """The TLS context a price fetch uses.
+
+    Python 3.13 turned on `VERIFY_X509_STRICT`, which refuses a certificate
+    that leaves out extensions RFC 5280 requires - among them the Authority
+    Key Identifier, which TLS-inspecting corporate proxies routinely omit. The
+    chain, the hostname and the expiry are verified either way; what the
+    relaxed context drops is conformance linting, and that is the difference
+    between "prices work behind the company proxy" and "nothing ever prices".
+
+    Off unless asked for: a price feed failing is not a reason to quietly lower
+    somebody's security defaults for them. Cached per setting because building
+    a context reloads the whole trust store, and a refresh does this per
+    holding.
+    """
+    context = ssl.create_default_context()
+    if relaxed:
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return context
+
+
+def _tls():
+    return _context(bool(getattr(settings, "PRICE_TLS_RELAXED", False)))
+
+
+def _unreachable(exc, provider):
+    """Why a provider could not be reached, in terms the reader can act on.
+
+    "Check the connection" sends somebody to their router when the connection
+    was fine and their proxy's certificate was the problem, which is an hour
+    nobody gets back.
+    """
+    if isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
+        return PriceUnavailable(
+            f"{provider}'s certificate did not verify - a proxy is probably inspecting "
+            "TLS. See PRICE_TLS_RELAXED."
+        )
+    return PriceUnavailable(f"Could not reach {provider}. Check the connection.")
 
 
 def _pct_setting(name):
@@ -347,7 +390,7 @@ def fetch_quote(ticker):
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS, context=_tls()) as response:
             payload = json.load(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -356,7 +399,7 @@ def fetch_quote(ticker):
             raise PriceUnavailable("Yahoo Finance is rate limiting us. Try again shortly.") from exc
         raise PriceUnavailable(f"Yahoo Finance returned an error for {ticker}.") from exc
     except urllib.error.URLError as exc:
-        raise PriceUnavailable("Could not reach Yahoo Finance. Check the connection.") from exc
+        raise _unreachable(exc, "Yahoo Finance") from exc
     except (TimeoutError, json.JSONDecodeError) as exc:
         raise PriceUnavailable(f"No timely response for {ticker}.") from exc
 
@@ -395,14 +438,14 @@ def fetch_nav(scheme_code):
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS, context=_tls()) as response:
             payload = json.load(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise PriceUnavailable(f"Scheme {scheme_code} was not found in the NAV feed.") from exc
         raise PriceUnavailable("The NAV feed returned an error.") from exc
     except urllib.error.URLError as exc:
-        raise PriceUnavailable("Could not reach the NAV feed. Check the connection.") from exc
+        raise _unreachable(exc, "the NAV feed") from exc
     except (TimeoutError, json.JSONDecodeError) as exc:
         raise PriceUnavailable(f"No timely NAV response for scheme {scheme_code}.") from exc
 
@@ -438,14 +481,16 @@ def fetch_nav_history(scheme_code):
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS * 3) as response:
+        with urllib.request.urlopen(
+            request, timeout=TIMEOUT_SECONDS * 3, context=_tls()
+        ) as response:
             payload = json.load(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise PriceUnavailable(f"Scheme {scheme_code} was not found in the NAV feed.") from exc
         raise PriceUnavailable("The NAV feed returned an error.") from exc
     except urllib.error.URLError as exc:
-        raise PriceUnavailable("Could not reach the NAV feed. Check the connection.") from exc
+        raise _unreachable(exc, "the NAV feed") from exc
     except (TimeoutError, json.JSONDecodeError) as exc:
         raise PriceUnavailable(f"No timely NAV history for scheme {scheme_code}.") from exc
 

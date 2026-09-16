@@ -173,6 +173,16 @@ if "test" in sys.argv:
         scope: None for scope in REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"]
     }
 
+# --- Price feeds ---
+# Python 3.13 verifies certificates against RFC 5280 strictly, and a corporate
+# proxy that re-signs TLS usually omits the Authority Key Identifier it wants -
+# so every quote fails with a verification error on an otherwise fine network.
+# Turning this on drops that conformance check and nothing else: the chain, the
+# hostname and the expiry are still verified. Leave it off unless price fetches
+# actually fail that way; the error message says so when they do.
+PRICE_TLS_RELAXED = env_bool("PRICE_TLS_RELAXED", False)
+
+
 # --- Cross origin: the React dev server must be able to send the session cookie ---
 CORS_ALLOWED_ORIGINS = env_list(
     "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
