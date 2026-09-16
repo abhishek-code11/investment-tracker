@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Investment Tracker">
+  <!-- A solid tile rather than a bare glyph: a favicon sits on whatever colour
+       the browser's tab strip happens to be, and a line on its own disappears
+       into a dark one. The blue is the accent token in styles.css; if that
+       changes, change this with it. -->
+  <rect width="32" height="32" rx="7" fill="#3355e0"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7 21.5 L13.5 15 L17.5 19 L25 11"/>
+    <path d="M19.5 11 H25 V16.5"/>
+  </g>
+</svg>
