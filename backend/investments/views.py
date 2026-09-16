@@ -39,6 +39,8 @@ from .serializers import (
     InvestmentCreateSerializer,
     InvestmentDetailSerializer,
     InvestmentSerializer,
+    DemergerSerializer,
+    ImportDemergerSerializer,
     InvestmentUpdateSerializer,
     OpeningPositionSerializer,
     SecuritySerializer,
@@ -552,6 +554,40 @@ class InvestmentViewSet(viewsets.ModelViewSet):
                 problems.append({"id": investment.id, "name": investment.name, "reason": problem})
         return added, problems
 
+    @action(detail=True, methods=["post"])
+    @db_transaction.atomic
+    def demerge(self, request, pk=None):
+        """Divide this holding's cost with the company it was demerged into.
+
+        Reached through `get_object`, and the receiving holding is resolved
+        through the same scoped queryset, so neither end can be one the caller
+        is not allowed to see.
+
+        The cost moves, it is not created: what leaves here is what the new
+        shares carry, and each parcel of them is dated on the purchase it came
+        out of, because that is where their holding period starts.
+        """
+        investment = self.get_object()
+        serializer = DemergerSerializer(
+            data=request.data,
+            context={"investment": investment, "visible": self.get_queryset()},
+        )
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            ledger.record_demerger(
+                investment,
+                txn_date=serializer.validated_data["txn_date"],
+                child=serializer.child,
+                units=serializer.validated_data["units"],
+                cost_percent=serializer.validated_data["cost_percent"],
+                user=request.user,
+            )
+        except ValueError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
+
+        return self._respond_with(investment)
+
     @action(detail=True, methods=["get"], url_path="priceable")
     def priceable(self, request, pk=None):
         """Whether this holding can be priced, and by what."""
@@ -981,6 +1017,7 @@ class ImportView(APIView):
             owner=owner,
             visible=reports.loaded(reports.visible_investments(request.user)),
             openings=self._openings(request),
+            demergers=self._demergers(request),
         )
         payload["preview"] = importing.summarise(groups, row_problems)
 
@@ -1013,6 +1050,35 @@ class ImportView(APIView):
             )
 
         serializer = OpeningPositionSerializer(data=raw, many=True)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
+
+    def _demergers(self, request):
+        """Demergers the user has told us about, for holdings the file cannot explain.
+
+        The cost is not invented here either - it is divided. What the new
+        shares carry comes out of the holding they were demerged from, so the
+        two halves still add up to what was actually paid.
+        """
+        return self._json_list(
+            request, "demergers", ImportDemergerSerializer, self.MAX_OPENINGS
+        )
+
+    def _json_list(self, request, field, serializer_class, cap):
+        """One JSON list sent alongside the files, validated."""
+        raw = request.data.get(field)
+        if not raw:
+            return []
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError as exc:
+                raise ValidationError({field: ["That is not a readable list."]}) from exc
+        if not isinstance(raw, list):
+            raise ValidationError({field: ["Expected a list."]})
+        if len(raw) > cap:
+            raise ValidationError({field: [f"That is more than {cap} entries."]})
+        serializer = serializer_class(data=raw, many=True)
         serializer.is_valid(raise_exception=True)
         return serializer.validated_data
 

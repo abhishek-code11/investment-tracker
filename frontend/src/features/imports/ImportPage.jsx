@@ -82,13 +82,21 @@ export function ImportPage() {
   // account for. Held here, not on the server, so an abandoned import leaves
   // nothing behind - the same reason the file itself is posted twice.
   const [openings, setOpenings] = useState([]);
+  // Demergers are held the same way, and for the same reason.
+  const [demergers, setDemergers] = useState([]);
 
   const send = async (chosen, options = {}) => {
     if (!chosen || !chosen.length) return;
     setError(null);
     setPending(options.confirm ? 'commit' : 'preview');
     try {
-      const response = await importsApi.upload(chosen, { broker, owner, openings, ...options });
+      const response = await importsApi.upload(chosen, {
+        broker,
+        owner,
+        openings,
+        demergers,
+        ...options,
+      });
       setResult(response);
       if (options.confirm) setApplied(response.applied);
     } catch (caught) {
@@ -106,7 +114,8 @@ export function ImportPage() {
     setResult(null);
     setBroker('');
     setOpenings([]);
-    send(chosen, { broker: '', openings: [] });
+    setDemergers([]);
+    send(chosen, { broker: '', openings: [], demergers: [] });
   };
 
   /** Record what the holder says these units cost, and read the preview again. */
@@ -114,6 +123,13 @@ export function ImportPage() {
     const next = [...openings, opening];
     setOpenings(next);
     send(files, { openings: next });
+  };
+
+  /** Say which holding these shares were demerged out of, and read it again. */
+  const addDemerger = (demerger) => {
+    const next = [...demergers, demerger];
+    setDemergers(next);
+    send(files, { demergers: next });
   };
 
   const chooseOwner = (next) => {
@@ -131,6 +147,7 @@ export function ImportPage() {
     setError(null);
     setBroker('');
     setOpenings([]);
+    setDemergers([]);
     if (inputRef.current) inputRef.current.value = '';
   };
 
@@ -269,6 +286,13 @@ export function ImportPage() {
                 left out — each says why below.
               </p>
             )}
+            {totals.demergers > 0 && (
+              <p className="faint" style={{ marginTop: 6 }}>
+                {totals.demergers}{' '}
+                {totals.demergers === 1 ? 'demerger divides a holding' : 'demergers divide holdings'}{' '}
+                — the cost moves across rather than being counted twice.
+              </p>
+            )}
             {totals.splits > 0 && (
               <p className="faint" style={{ marginTop: 6 }}>
                 {totals.splits} stock {totals.splits === 1 ? 'split was' : 'splits were'} recognised
@@ -283,6 +307,7 @@ export function ImportPage() {
             preview={preview}
             applied={applied}
             onAddOpening={applied ? null : addOpening}
+            onAddDemerger={applied ? null : addDemerger}
             busy={pending === 'preview'}
           />
 
@@ -324,7 +349,7 @@ export function ImportPage() {
  * the investments list already uses. A tradebook is checked on a phone more
  * often than not, and a seven-column table is unreadable there.
  */
-function PreviewTable({ preview, applied, onAddOpening, busy }) {
+function PreviewTable({ preview, applied, onAddOpening, onAddDemerger, busy }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('');
   const [source, setSource] = useState('');
@@ -350,6 +375,7 @@ function PreviewTable({ preview, applied, onAddOpening, busy }) {
       problem: group.problem,
       note: group.note,
       splits: group.splits || [],
+      demerger: group.demerger,
       isin: group.isin,
     })),
     ...preview.row_problems.map((problem, position) => ({
@@ -365,9 +391,16 @@ function PreviewTable({ preview, applied, onAddOpening, busy }) {
       duplicates: 0,
       problem: problem.reason,
       splits: [],
+      demerger: null,
       isin: '',
     })),
   ];
+
+  // A demerger's parent has to be in this upload, because its cost is carved
+  // out of its own lots. Only instruments that bought something can be one.
+  const parents = preview.groups
+    .filter((group) => group.buys > 0)
+    .map((group) => ({ symbol: group.symbol, isin: group.isin, name: group.name }));
 
   // Which files fed this batch, so one of several can be looked at alone.
   const sources = [...new Set(entries.flatMap((entry) => entry.sources))].sort();
@@ -481,6 +514,8 @@ function PreviewTable({ preview, applied, onAddOpening, busy }) {
                   entry={entry}
                   showSource={sources.length > 1}
                   onAddOpening={onAddOpening}
+                  onAddDemerger={onAddDemerger}
+                  parents={parents}
                   busy={busy}
                 />
             ))}
@@ -507,6 +542,8 @@ function PreviewTable({ preview, applied, onAddOpening, busy }) {
                     entry={entry}
                     showSource={sources.length > 1}
                     onAddOpening={onAddOpening}
+                    onAddDemerger={onAddDemerger}
+                    parents={parents}
                     busy={busy}
                   />
                 ))}
@@ -532,7 +569,7 @@ const periodOf = (entry) =>
     : '—';
 
 /** One line of the file on a phone. */
-function EntryCard({ entry, showSource, onAddOpening, busy }) {
+function EntryCard({ entry, showSource, onAddOpening, onAddDemerger, parents, busy }) {
   const action = ACTION_LABELS[entry.action] || ACTION_LABELS.ADD;
   return (
     <div className="row-card is-static">
@@ -556,11 +593,23 @@ function EntryCard({ entry, showSource, onAddOpening, busy }) {
           a sale.
         </div>
       ))}
+      {entry.demerger && (
+        <div className="row-card-bottom faint">
+          {entry.demerger.cost_percent}% of this holding's cost moves to{' '}
+          {entry.demerger.child} on {formatDate(entry.demerger.txn_date)}.
+        </div>
+      )}
       {entry.problem ? (
         <>
           <div className="row-card-bottom tone-negative">{entry.problem}</div>
           {onAddOpening && entry.action === 'SKIP' && (
-            <OpeningForm entry={entry} onAdd={onAddOpening} busy={busy} />
+            <ResolveBlocked
+              entry={entry}
+              parents={parents}
+              onAddOpening={onAddOpening}
+              onAddDemerger={onAddDemerger}
+              busy={busy}
+            />
           )}
         </>
       ) : (
@@ -582,6 +631,132 @@ function EntryCard({ entry, showSource, onAddOpening, busy }) {
 }
 
 /** The same line where there is room for columns. */
+/**
+ * Where a blocked instrument's units came from.
+ *
+ * Two answers, and they are not the same event. An earlier purchase adds cost
+ * that was paid and never recorded. A demerger adds no cost at all - it divides
+ * cost already sitting in another holding, which is why that one asks which
+ * holding rather than how much.
+ */
+function ResolveBlocked({ entry, parents, onAddOpening, onAddDemerger, busy }) {
+  const [choice, setChoice] = useState('');
+  const others = (parents || []).filter((item) => item.symbol !== entry.symbol);
+
+  if (!choice) {
+    return (
+      <div className="resolve-choice">
+        <span className="faint">Where did these units come from?</span>
+        <Button variant="secondary" onClick={() => setChoice('bought')}>
+          I bought them earlier
+        </Button>
+        {onAddDemerger && others.length > 0 && (
+          <Button variant="secondary" onClick={() => setChoice('demerger')}>
+            They came from a demerger
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {choice === 'bought' ? (
+        <OpeningForm entry={entry} onAdd={onAddOpening} busy={busy} />
+      ) : (
+        <DemergerForm entry={entry} parents={others} onAdd={onAddDemerger} busy={busy} />
+      )}
+      <button type="button" className="link-button faint" onClick={() => setChoice('')}>
+        Back
+      </button>
+    </>
+  );
+}
+
+/**
+ * Which holding these shares were demerged out of, and how much of its cost
+ * came with them.
+ *
+ * The percentage is the one in the company's scheme of arrangement. Nothing
+ * here works it out: no feed carries it, and a worked-out proportion is a
+ * worked-out capital gain.
+ */
+function DemergerForm({ entry, parents, onAdd, busy }) {
+  const [parent, setParent] = useState('');
+  const [txnDate, setTxnDate] = useState('');
+  const [units, setUnits] = useState('');
+  const [percent, setPercent] = useState('');
+
+  const chosen = parents.find((item) => item.symbol === parent);
+  const ready = chosen && txnDate && Number(units) > 0 && Number(percent) > 0 && Number(percent) < 100;
+
+  return (
+    <form
+      className="opening-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready) return;
+        onAdd({
+          child_symbol: entry.symbol,
+          child_isin: entry.isin || '',
+          parent_symbol: chosen.symbol,
+          parent_isin: chosen.isin || '',
+          txn_date: txnDate,
+          units,
+          cost_percent: percent,
+        });
+      }}
+    >
+      <div className="opening-fields">
+        <label>
+          <span className="faint">Demerged from</span>
+          <select value={parent} onChange={(event) => setParent(event.target.value)}>
+            <option value="">Choose a holding</option>
+            {parents.map((item) => (
+              <option key={item.symbol} value={item.symbol}>
+                {item.name || item.symbol}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span className="faint">Demerged on</span>
+          <input
+            type="date"
+            value={txnDate}
+            max={new Date().toISOString().slice(0, 10)}
+            onChange={(event) => setTxnDate(event.target.value)}
+          />
+        </label>
+        <label>
+          <span className="faint">Units received</span>
+          <input
+            type="number"
+            min="0"
+            step="any"
+            value={units}
+            onChange={(event) => setUnits(event.target.value)}
+          />
+        </label>
+        <label>
+          <span className="faint">Share of cost (%)</span>
+          <input
+            type="number"
+            min="0"
+            max="100"
+            step="any"
+            value={percent}
+            onChange={(event) => setPercent(event.target.value)}
+          />
+        </label>
+      </div>
+      <Button type="submit" variant="secondary" disabled={!ready} loading={busy}>
+        Record demerger
+      </Button>
+    </form>
+  );
+}
+
 /**
  * What the holder says these units cost.
  *
@@ -650,7 +825,7 @@ function OpeningForm({ entry, onAdd, busy }) {
   );
 }
 
-function EntryRow({ entry, showSource, onAddOpening, busy }) {
+function EntryRow({ entry, showSource, onAddOpening, onAddDemerger, parents, busy }) {
   const action = ACTION_LABELS[entry.action] || ACTION_LABELS.ADD;
   return (
     <tr>
@@ -676,8 +851,20 @@ function EntryRow({ entry, showSource, onAddOpening, busy }) {
             not a sale.
           </div>
         ))}
+        {entry.demerger && (
+          <div className="faint" style={{ marginTop: 4, maxWidth: '44ch' }}>
+            {entry.demerger.cost_percent}% of this holding's cost moves to{' '}
+            {entry.demerger.child} on {formatDate(entry.demerger.txn_date)}.
+          </div>
+        )}
         {onAddOpening && entry.action === 'SKIP' && (
-          <OpeningForm entry={entry} onAdd={onAddOpening} busy={busy} />
+          <ResolveBlocked
+            entry={entry}
+            parents={parents}
+            onAddOpening={onAddOpening}
+            onAddDemerger={onAddDemerger}
+            busy={busy}
+          />
         )}
       </td>
       <td>

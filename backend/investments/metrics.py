@@ -25,10 +25,15 @@ MONEY_CONTEXT = Context(prec=60, rounding=ROUND_HALF_UP)
 ZERO = Decimal("0")
 ONE = Decimal("1")
 
-#: Within one day: buy, then split, then sell. A same-day purchase stays
-#: available to a same-day sale however the broker ordered the rows, and a split
-#: lands after the day's purchases and before the day's sales.
-_REPLAY_ORDER = {"BUY": 0, "SPLIT": 1, "SELL": 2}
+#: Within one day: buy, then the adjustments, then sell. A same-day purchase
+#: stays available to a same-day sale however the broker ordered the rows, and
+#: an adjustment lands after the day's purchases and before the day's sales.
+_REPLAY_ORDER = {"BUY": 0, "SPLIT": 1, "DEMERGE": 2, "SELL": 3}
+
+#: Kinds that adjust a position without money moving. Kept as strings so this
+#: module stays free of model imports, which is what lets it be unit-tested on
+#: plain objects.
+_ADJUSTMENTS = frozenset({"SPLIT", "DEMERGE"})
 CENT = Decimal("0.01")
 MICRO = Decimal("0.000001")
 HUNDRED = Decimal("100")
@@ -192,7 +197,7 @@ def transaction_flows(transactions, as_of):
     """Purchases as money out, sales as money in, dated."""
     flows = []
     for txn in transactions:
-        if txn.txn_date > as_of or txn.kind == "SPLIT":
+        if txn.txn_date > as_of or txn.kind in _ADJUSTMENTS:
             continue
         flows.append((txn.txn_date, -txn.amount if txn.kind == "BUY" else txn.amount))
     return flows
@@ -304,6 +309,18 @@ def build_lots(transactions):
                 lot["cost_per_unit"] /= ratio
             continue
 
+        if txn.kind == "DEMERGE":
+            # The mirror of a split: the units are untouched, part of what they
+            # cost left with the company spun off. Dating it on its own day is
+            # what keeps an earlier sale's booked gain where it was - the cost
+            # only drops for the sales that come after.
+            kept = txn.ratio or ONE
+            if kept <= 0:
+                continue
+            for lot in lots:
+                lot["cost_per_unit"] *= kept
+            continue
+
         if txn.kind != "SELL":
             continue
 
@@ -382,7 +399,7 @@ def walk_ledger(transactions):
     total_charges = ZERO
 
     for txn in transactions:
-        if txn.kind == "SPLIT":
+        if txn.kind in _ADJUSTMENTS:
             continue  # no money moved, so it belongs in no total here
         total_charges += txn.charges
         if txn.kind == "BUY":
@@ -492,7 +509,7 @@ def rebook_sales(transactions):
     changed = []
 
     for txn in ordered:
-        if txn.kind in ("BUY", "SPLIT"):
+        if txn.kind in ("BUY",) or txn.kind in _ADJUSTMENTS:
             history.append(txn)
             continue
 

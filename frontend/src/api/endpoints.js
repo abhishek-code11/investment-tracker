@@ -19,6 +19,7 @@ export const investments = {
   buy: (id, payload) => api.post(`/investments/${id}/buy/`, payload),
   sell: (id, payload) => api.post(`/investments/${id}/sell/`, payload),
   close: (id, payload) => api.post(`/investments/${id}/close/`, payload),
+  demerge: (id, payload) => api.post(`/investments/${id}/demerge/`, payload),
   mark: (id, payload) => api.post(`/investments/${id}/valuations/`, payload),
   refreshPrices: (params) => api.post('/investments/refresh-prices/', {}, { params }),
   refreshPrice: (id) => api.post(`/investments/${id}/refresh-price/`),
@@ -48,7 +49,7 @@ export const securities = {
  * promised and what the import did cannot drift apart.
  */
 export const imports = {
-  upload: (files, { broker, owner, confirm, openings } = {}) => {
+  upload: (files, { broker, owner, confirm, openings, demergers } = {}) => {
     const form = new FormData();
     // One field name, repeated: several tradebooks reconcile as one batch, so
     // a sale in one file can find the shares another file bought.
@@ -61,6 +62,9 @@ export const imports = {
     // the file rather than saved first, so an abandoned import still leaves
     // nothing behind.
     if (openings && openings.length) form.append('openings', JSON.stringify(openings));
+    // Demergers divide a holding's cost with the company split off it, so both
+    // ends have to be named before the preview can price either.
+    if (demergers && demergers.length) form.append('demergers', JSON.stringify(demergers));
     return api.post('/imports/', form);
   },
 };

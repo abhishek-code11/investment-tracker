@@ -16,6 +16,7 @@ from .models import (
     Security,
     Status,
     StockDetail,
+    StockExchange,
     Transaction,
     TransactionKind,
     Valuation,
@@ -206,6 +207,136 @@ class OpeningPositionSerializer(serializers.Serializer):
         if not (attrs.get("symbol") or attrs.get("isin")):
             raise serializers.ValidationError(
                 {"symbol": ["Say which holding this opening purchase belongs to."]}
+            )
+        return attrs
+
+
+class DemergerSerializer(serializers.Serializer):
+    """A company split in two, and the cost that has to follow the shares.
+
+    The proportion is the one declared in the company's own scheme of
+    arrangement. It is asked for rather than derived: no price feed carries it,
+    and a derived proportion is a derived capital gain.
+
+    The new company is either a holding that already exists - resolved through
+    the caller's own scope, so a demerger can never write into someone else's
+    portfolio - or one named here and created.
+    """
+
+    txn_date = serializers.DateField()
+    cost_percent = serializers.DecimalField(
+        max_digits=7,
+        decimal_places=4,
+        min_value=Decimal("0.0001"),
+        max_value=Decimal("99.9999"),
+        help_text="Share of the holding's cost that moves to the new company.",
+    )
+    units = serializers.DecimalField(
+        max_digits=18, decimal_places=6, min_value=Decimal("0.000001"),
+        help_text="Units of the new company received.",
+    )
+    child_investment = serializers.IntegerField(required=False, allow_null=True)
+    name = serializers.CharField(max_length=160, required=False, allow_blank=True)
+    symbol = serializers.CharField(max_length=32, required=False, allow_blank=True)
+    isin = serializers.CharField(max_length=12, required=False, allow_blank=True)
+    exchange = serializers.ChoiceField(
+        choices=StockExchange.choices, required=False, allow_blank=True
+    )
+
+    def validate_txn_date(self, value):
+        if value > date.today():
+            raise serializers.ValidationError("A demerger cannot be in the future.")
+        return value
+
+    def validate_child_investment(self, value):
+        if value is None:
+            return None
+        visible = self.context["visible"]
+        child = visible.filter(pk=value).first()
+        if child is None:
+            # Same shape as every other out-of-scope id: absent, not forbidden.
+            raise serializers.ValidationError("No such holding.")
+        if child.pk == self.context["investment"].pk:
+            raise serializers.ValidationError("A holding cannot demerge into itself.")
+        if child.category != Category.STOCK:
+            raise serializers.ValidationError("Shares can only demerge into shares.")
+        self._child = child
+        return value
+
+    def validate(self, attrs):
+        parent = self.context["investment"]
+        if parent.category != Category.STOCK:
+            raise serializers.ValidationError(
+                {"detail": "Only a shareholding can be demerged."}
+            )
+        if not attrs.get("child_investment") and not (attrs.get("name") or attrs.get("symbol")):
+            raise serializers.ValidationError(
+                {"name": ["Name the company received, or pick a holding it is already in."]}
+            )
+        return attrs
+
+    @property
+    def child(self):
+        """The holding receiving the shares, existing or newly made."""
+        existing = getattr(self, "_child", None)
+        if existing is not None:
+            return existing
+
+        parent = self.context["investment"]
+        data = self.validated_data
+        symbol = (data.get("symbol") or "").upper()
+        # Mirrors importing._create_holding rather than InvestmentCreateSerializer,
+        # which ties the opening purchase to opened_on - a demerged holding's
+        # parcels all predate the demerger, which is the point of them.
+        child = Investment.objects.create(
+            owner=parent.owner,
+            category=Category.STOCK,
+            name=(data.get("name") or symbol)[:160],
+            opened_on=data["txn_date"],
+            notes=f"Received in the demerger of {parent.name} on {data['txn_date']}",
+        )
+        StockDetail.objects.create(
+            investment=child,
+            symbol=(symbol or child.name)[:32],
+            exchange=data.get("exchange") or StockExchange.NSE,
+            isin=(data.get("isin") or "").upper()[:12],
+        )
+        return child
+
+
+class ImportDemergerSerializer(serializers.Serializer):
+    """A demerger told to the importer, naming both ends as the file spells them.
+
+    Identified by symbol rather than by holding id because neither end need
+    exist yet - both can be arriving in the same upload. The child keeps the
+    file's own spelling of its ticker, which is what lets the next upload of the
+    same tradebook reconcile against it.
+    """
+
+    child_symbol = serializers.CharField(max_length=32, allow_blank=True, required=False)
+    child_isin = serializers.CharField(max_length=12, allow_blank=True, required=False)
+    parent_symbol = serializers.CharField(max_length=32, allow_blank=True, required=False)
+    parent_isin = serializers.CharField(max_length=12, allow_blank=True, required=False)
+    txn_date = serializers.DateField()
+    units = serializers.DecimalField(
+        max_digits=18, decimal_places=6, min_value=Decimal("0.000001")
+    )
+    cost_percent = serializers.DecimalField(
+        max_digits=7, decimal_places=4,
+        min_value=Decimal("0.0001"), max_value=Decimal("99.9999"),
+    )
+
+    def validate_txn_date(self, value):
+        if value > date.today():
+            raise serializers.ValidationError("A demerger cannot be in the future.")
+        return value
+
+    def validate(self, attrs):
+        if not (attrs.get("child_symbol") or attrs.get("child_isin")):
+            raise serializers.ValidationError({"child_symbol": ["Name the company received."]})
+        if not (attrs.get("parent_symbol") or attrs.get("parent_isin")):
+            raise serializers.ValidationError(
+                {"parent_symbol": ["Say which holding these shares came out of."]}
             )
         return attrs
 

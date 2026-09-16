@@ -1498,6 +1498,26 @@ fieldset {
   width: 52px;
 }
 
+.chart-plot {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Dates under the plot, placed by the same date scale the line uses, so an
+   uneven final segment lines up with the label that explains it. */
+.chart-xaxis {
+  position: relative;
+  height: 18px;
+}
+
+.chart-tick-x {
+  position: absolute;
+  top: 3px;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
 .chart-tick {
   position: absolute;
   right: var(--space-2);
@@ -1859,9 +1879,15 @@ dl {
   min-width: 0;
 }
 
-.opening-form input {
+.opening-form input,
+.opening-form select {
   min-width: 0;
   width: 11ch;
+}
+
+.opening-form select {
+  width: auto;
+  max-width: 22ch;
 }
 
 .opening-form input[type='date'] {
@@ -1877,7 +1903,36 @@ dl {
     flex: 1 1 8rem;
   }
   .opening-form input,
+  .opening-form select,
   .opening-form input[type='date'] {
     width: 100%;
+    max-width: none;
   }
+}
+
+/* The two ways a blocked instrument can be explained. Sits where the form will,
+   so choosing one does not move the row. */
+.resolve-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+/* A button that reads as prose, for a step back out of a form. */
+.link-button {
+  background: none;
+  border: 0;
+  padding: 4px 0;
+  font: inherit;
+  color: var(--text-muted);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.link-button:hover {
+  color: var(--text);
 }

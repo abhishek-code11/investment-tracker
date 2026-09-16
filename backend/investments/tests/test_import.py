@@ -934,3 +934,97 @@ class CorporateActionTests(BaseAPITestCase):
             format="multipart",
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class ImportDemergerTests(BaseAPITestCase):
+    """Resolving a blocked instrument by saying where its shares came from.
+
+    This is the Jasch shape out of the user's own tradebooks: a parent bought
+    and part-sold, then a child sold that nothing ever bought.
+    """
+
+    ROWS = [
+        zerodha_trade(symbol="JASCH", isin="INE00PP01015", when="2023-09-08",
+                      qty=59, price="238.85", trade_id="1"),
+        zerodha_trade(symbol="JASCH", isin="INE00PP01015", when="2023-09-22",
+                      side="sell", qty=15, price="316", trade_id="2"),
+        zerodha_trade(symbol="JASCHGT", isin="INE00QQ01013", when="2024-02-19",
+                      side="sell", qty=17, price="507.85", trade_id="3"),
+    ]
+
+    def post(self, confirm=False, demergers=None):
+        self.login(self.alice)
+        body = {"file": csv_upload(zerodha_rows(self.ROWS))}
+        if confirm:
+            body["confirm"] = "true"
+        if demergers is not None:
+            body["demergers"] = json.dumps(demergers)
+        response = self.client.post(reverse("imports"), body, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        return response.json()
+
+    def instruction(self, **overrides):
+        return [{
+            "child_symbol": "JASCHGT", "child_isin": "INE00QQ01013",
+            "parent_symbol": "JASCH", "parent_isin": "INE00PP01015",
+            "txn_date": "2024-02-15", "units": "44", "cost_percent": "20",
+            **overrides,
+        }]
+
+    def test_without_it_the_child_is_blocked(self):
+        totals = self.post()["preview"]["totals"]
+        self.assertEqual(totals["blocked"], 1)
+
+    def test_naming_the_parent_unblocks_the_child(self):
+        preview = self.post(demergers=self.instruction())["preview"]
+        self.assertEqual(preview["totals"]["blocked"], 0)
+        self.assertEqual(preview["totals"]["demergers"], 1)
+        parent = next(g for g in preview["groups"] if g["symbol"] == "JASCH")
+        self.assertEqual(parent["demerger"]["cost_percent"], "20.0000")
+
+    def test_the_cost_is_divided_and_the_dates_inherited(self):
+        self.post(confirm=True, demergers=self.instruction())
+
+        parent = Investment.objects.get(stock_detail__symbol="JASCH")
+        child = Investment.objects.get(stock_detail__symbol="JASCHGT")
+
+        # 59 at 238.85 = 14,092.15; 44 held after the September sale.
+        parent_cost = metrics.walk_ledger(list(parent.transactions.all()))["cost_basis_held"]
+        child_cost = metrics.walk_ledger(list(child.transactions.all()))["cost_basis_held"]
+        # 44 units were held when the demerger happened; the child has since
+        # sold 17 of its parcels, so that cost sits in the sale, not the holding.
+        sold = child.transactions.get(kind="SELL").cost_basis
+        self.assertEqual(
+            metrics.money(parent_cost + child_cost + sold),
+            metrics.money(Decimal("44") * Decimal("238.85")),
+        )
+
+        # The child's units were acquired with the parent's, not on the demerger.
+        lots = metrics.build_lots(list(child.transactions.all()))["lots"]
+        self.assertEqual({lot["txn"].txn_date.isoformat() for lot in lots}, {"2023-09-08"})
+
+        # The September sale, booked before the demerger, is untouched.
+        september = parent.transactions.get(kind="SELL", txn_date="2023-09-22")
+        self.assertEqual(september.cost_basis, Decimal("3582.75"))  # 15 x 238.85
+
+    def test_re_uploading_with_the_same_demerger_adds_nothing(self):
+        first = self.post(confirm=True, demergers=self.instruction())["applied"]
+        self.assertEqual(first["demergers_added"], 1)
+        again = self.post(confirm=True, demergers=self.instruction())["applied"]
+        self.assertEqual((again["trades_added"], again["demergers_added"]), (0, 0))
+        self.assertEqual(Investment.objects.count(), 2)
+
+    def test_a_demerger_naming_a_holding_that_is_not_there_changes_nothing(self):
+        totals = self.post(demergers=self.instruction(parent_symbol="NOSUCH", parent_isin=""))
+        self.assertEqual(totals["preview"]["totals"]["blocked"], 1)
+        self.assertEqual(totals["preview"]["totals"]["demergers"], 0)
+
+    def test_the_share_of_cost_is_validated(self):
+        self.login(self.alice)
+        response = self.client.post(
+            reverse("imports"),
+            {"file": csv_upload(zerodha_rows(self.ROWS)),
+             "demergers": json.dumps(self.instruction(cost_percent="140"))},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)

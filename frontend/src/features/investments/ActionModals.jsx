@@ -426,6 +426,85 @@ export function PriceModal({ investment, open, onClose, onDone }) {
 }
 
 /** Close a position that ended without proceeds. */
+/**
+ * A company split in two, and the cost that follows the shares out.
+ *
+ * A demerger creates no cost, it divides cost already paid: this holding keeps
+ * the rest, and the shares received carry what leaves. The percentage is the
+ * one in the company's own scheme of arrangement — nothing here derives it,
+ * because a derived proportion is a derived capital gain.
+ *
+ * ponytail: makes a new holding only. Demerging into one that already exists is
+ * what the import screen does, where the file names both ends; add a picker
+ * here if anyone needs it outside an import.
+ */
+export function DemergerModal({ investment, open, onClose, onDone }) {
+  const [form, setForm] = useState({
+    txn_date: today(),
+    name: '',
+    symbol: '',
+    units: '',
+    cost_percent: '',
+  });
+  const [errors, setErrors] = useState({});
+  const action = useSubmit((payload) => investmentsApi.demerge(investment.id, payload));
+
+  const onSubmit = async (event) => {
+    event.preventDefault();
+    const found = {};
+    if (!form.txn_date || form.txn_date > today()) found.txn_date = 'Pick a date up to today.';
+    else if (form.txn_date < investment.opened_on)
+      found.txn_date = 'Cannot be before this holding started.';
+    if (!form.name.trim() && !form.symbol.trim()) found.name = 'Name the company received.';
+    if (!(toNumber(form.units) > 0)) found.units = 'How many units were received?';
+    const percent = toNumber(form.cost_percent);
+    if (!(percent > 0 && percent < 100)) found.cost_percent = 'A share above 0 and below 100.';
+    setErrors(found);
+    if (hasErrors(found)) return;
+    try {
+      onDone(await action.submit(form));
+    } catch {
+      /* surfaced below */
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Record a demerger"
+      description="Part of this holding's cost moves to the company split off it. The units here do not change."
+    >
+      <form onSubmit={onSubmit} className="stack" noValidate>
+        {action.error && <Alert>{action.error}</Alert>}
+        <DateInput label="Demerged on" required max={today()} value={form.txn_date}
+          error={errors.txn_date || action.fieldErrors.txn_date}
+          onChange={(event) => setForm({ ...form, txn_date: event.target.value })} />
+        <TextInput label="Company received" required value={form.name}
+          error={errors.name || action.fieldErrors.name}
+          onChange={(event) => setForm({ ...form, name: event.target.value })} />
+        <TextInput label="Its ticker" value={form.symbol} placeholder="Optional"
+          error={action.fieldErrors.symbol}
+          onChange={(event) => setForm({ ...form, symbol: event.target.value })} />
+        <NumberInput label="Units received" required value={form.units}
+          error={errors.units || action.fieldErrors.units}
+          onChange={(event) => setForm({ ...form, units: event.target.value })} />
+        <NumberInput
+          label="Share of cost moving across (%)"
+          required
+          value={form.cost_percent}
+          hint="From the company's scheme of arrangement."
+          error={errors.cost_percent || action.fieldErrors.cost_percent}
+          onChange={(event) => setForm({ ...form, cost_percent: event.target.value })}
+        />
+        <Button type="submit" className="btn-block" loading={action.pending}>
+          {action.pending ? 'Recording…' : 'Record demerger'}
+        </Button>
+      </form>
+    </Modal>
+  );
+}
+
 export function CloseModal({ investment, open, onClose, onDone }) {
   const [form, setForm] = useState({ closed_on: today(), status: 'CLOSED', notes: '' });
   const [errors, setErrors] = useState({});

@@ -38,6 +38,7 @@ from .models import (
 
 ZERO = Decimal("0")
 ONE = Decimal("1")
+HUNDRED = Decimal("100")
 
 #: More than this listed and the preview is a wall rather than a check. It caps
 #: what is *shown*, never what is imported - a file is not silently trimmed.
@@ -65,6 +66,9 @@ class Group:
     #: Splits found in the file, as {"txn_date", "ratio", "rows"}. Each replaces
     #: the sell-and-rebuy pair the broker wrote, which is not a trade at all.
     splits: list = field(default_factory=list)
+    #: On a parent: the demerger the user has told us about, {"txn_date",
+    #: "kept", "child"}. Its cost leaves here and arrives as the child's lots.
+    demerger: dict = None
 
     @property
     def buys(self):
@@ -106,6 +110,15 @@ class Group:
                 {"txn_date": split["txn_date"], "ratio": metrics.qty(split["ratio"])}
                 for split in self.splits
             ],
+            "demerger": (
+                {
+                    "txn_date": self.demerger["txn_date"],
+                    "cost_percent": self.demerger["cost_percent"],
+                    "child": self.demerger["child_label"],
+                }
+                if self.demerger
+                else None
+            ),
         }
 
 
@@ -136,7 +149,7 @@ def _existing_by_key(investments):
     return by_isin, by_symbol
 
 
-def plan(trades, *, owner, visible, openings=()):
+def plan(trades, *, owner, visible, openings=(), demergers=()):
     """What importing these trades would do, without doing any of it.
 
     `visible` is the queryset the caller is allowed to see - the scoping helper
@@ -184,8 +197,115 @@ def plan(trades, *, owner, visible, openings=()):
         _note_unidentified(group)
         groups.append(group)
 
+    _apply_demergers(groups, demergers)
+
     groups.sort(key=lambda item: (bool(item.problem), item.symbol))
     return groups
+
+
+def _by_key(groups):
+    """Every group reachable by ISIN and by ticker, as the UI names them."""
+    index = {}
+    for group in groups:
+        for handle in (group.isin.upper(), group.symbol.upper(), group.key.upper()):
+            if handle:
+                index.setdefault(handle, group)
+    return index
+
+
+def _apply_demergers(groups, demergers):
+    """Divide a parent's cost with the company it was demerged into.
+
+    Runs after grouping, not before it like `_opening_trades`: the parcels are
+    carved out of the parent's own lots, so the parent's ledger has to exist
+    first. What the child receives is booked against the purchase it came out
+    of and dated on that purchase's day - the holding period of demerged shares
+    runs from when the original shares were bought.
+    """
+    if not demergers:
+        return
+    index = _by_key(groups)
+
+    for instruction in demergers:
+        child = index.get((instruction.get("child_isin") or "").upper()) or index.get(
+            (instruction.get("child_symbol") or "").upper()
+        )
+        parent = index.get((instruction.get("parent_isin") or "").upper()) or index.get(
+            (instruction.get("parent_symbol") or "").upper()
+        )
+        if child is None or parent is None or child is parent:
+            continue
+
+        txn_date = instruction["txn_date"]
+        percent = Decimal(instruction["cost_percent"])
+        units = Decimal(instruction["units"])
+        kept = (HUNDRED - percent) / HUNDRED
+
+        history = [txn for txn in proposed_ledger(parent) if txn.txn_date <= txn_date]
+        lots = [lot for lot in metrics.build_lots(history)["lots"] if lot["remaining"] > 0]
+        if not lots or units <= 0 or not 0 < percent < 100:
+            continue
+
+        # Parcels are carved out after the file's own rows have been checked
+        # against the ledger, so they have to be de-duplicated here or a second
+        # upload posts them again.
+        already = {
+            txn.external_ref
+            for txn in (child.investment.transactions.all() if child.investment else [])
+            if txn.external_ref
+        }
+
+        held_units = sum((lot["remaining"] for lot in lots), ZERO)
+        held_cost = metrics.money(
+            sum((lot["remaining"] * lot["cost_per_unit"] for lot in lots), ZERO)
+        )
+        if held_cost <= 0:
+            continue
+        moving = held_cost - metrics.money(held_cost * kept)
+
+        # Apportioned the same way `ledger.record_demerger` does it, last parcel
+        # taking the remainder, so the two routes produce identical rows.
+        spent, given = ZERO, ZERO
+        for position, lot in enumerate(lots):
+            last = position == len(lots) - 1
+            lot_cost = lot["remaining"] * lot["cost_per_unit"]
+            share = moving - spent if last else metrics.money(moving * lot_cost / held_cost)
+            parcel = units - given if last else metrics.qty(units * lot["remaining"] / held_units)
+            spent += share
+            given += parcel
+            if parcel <= 0:
+                continue
+            ref = f"DEMERGER:{parent.key}:{txn_date}:{lot['txn'].txn_date}:{position}"
+            if ref in already:
+                continue
+            child.fresh.append(
+                brokers.NormalizedTransaction(
+                    row=0,
+                    kind=TransactionKind.BUY,
+                    txn_date=lot["txn"].txn_date,
+                    symbol=child.symbol,
+                    quantity=parcel,
+                    price_per_unit=metrics.qty(share / parcel),
+                    isin=child.isin,
+                    source="demerger",
+                    external_ref=ref,
+                )
+            )
+
+        on_file = parent.investment is not None and any(
+            txn.kind == TransactionKind.DEMERGE and txn.txn_date == txn_date
+            for txn in parent.investment.transactions.all()
+        )
+        if not on_file:
+            parent.demerger = {
+                "txn_date": txn_date,
+                "kept": kept,
+                "cost_percent": percent,
+                "child_label": child.name or child.symbol,
+            }
+        # Both ends change shape, so both are judged again.
+        _check_ledger(parent)
+        _check_ledger(child)
 
 
 def _opening_trades(openings):
@@ -382,16 +502,16 @@ def _split_already_recorded(group, rows):
         group.fresh.append(trade)
 
 
-def _check_ledger(group):
-    """Would the merged ledger hold together? Simulated, never written.
+def proposed_ledger(group):
+    """This holding's ledger as it would stand once the file is in.
 
-    The rows are the real thing, unsaved: the same `build_lots` the rest of the
-    app runs on decides, so the preview cannot disagree with what a save does.
+    Real `Transaction` objects, unsaved: what is already on file, plus the
+    trades about to be posted, plus the adjustments recognised in the file. The
+    same rows the save will produce, so nothing decided from them can disagree
+    with what actually happens.
     """
-    if not group.fresh:
-        return
     existing = list(group.investment.transactions.all()) if group.investment else []
-    proposed = (
+    return (
         existing
         + [
             Transaction(
@@ -417,14 +537,40 @@ def _check_ledger(group):
             for split in group.splits
             if not split["already"]
         ]
+        + (
+            [
+                Transaction(
+                    kind=TransactionKind.DEMERGE,
+                    txn_date=group.demerger["txn_date"],
+                    quantity=ONE,
+                    price_per_unit=ZERO,
+                    charges=ZERO,
+                    amount=ZERO,
+                    ratio=group.demerger["kept"],
+                )
+            ]
+            if group.demerger
+            else []
+        )
     )
-    state = metrics.build_lots(proposed)
+
+
+def _check_ledger(group):
+    """Would the merged ledger hold together? Simulated, never written.
+
+    The rows are the real thing, unsaved: the same `build_lots` the rest of the
+    app runs on decides, so the preview cannot disagree with what a save does.
+    """
+    if not group.fresh:
+        return
+    state = metrics.build_lots(proposed_ledger(group))
+    group.problem = ""
     if state["oversold"] > 0:
         group.problem = (
             f"This file sells {metrics.units_text(state['oversold'])} units of {group.symbol} "
             "that were never bought in it. Either the purchase is in an earlier tradebook - "
             "upload them together - or these units came from a demerger, a merger or a transfer "
-            "in, which no tradebook records. Give the opening purchase below and this imports "
+            "in, which no tradebook records. Tell us below where they came from and this imports "
             "with the rest."
         )
 
@@ -452,6 +598,7 @@ def summarise(groups, row_problems):
             "splits": sum(
                 1 for group in usable for split in group.splits if not split["already"]
             ),
+            "demergers": sum(1 for group in usable if group.demerger),
             "invested": metrics.money(
                 sum(
                     (
@@ -474,11 +621,11 @@ def apply(groups, *, owner, user):
     use, so FIFO cost basis, the realised gain frozen onto each sale and the
     position's status all come out identical to typing them in by hand.
     """
-    created, updated, posted, splits_posted = [], [], 0, 0
+    created, updated, posted, splits_posted, demergers_posted = [], [], 0, 0, 0
 
     for group in groups:
         pending = [split for split in group.splits if not split["already"]]
-        if group.problem or not (group.fresh or pending):
+        if group.problem or not (group.fresh or pending or group.demerger):
             continue
 
         investment = group.investment
@@ -496,6 +643,9 @@ def apply(groups, *, owner, user):
             for trade in group.fresh
         ] + [(split["txn_date"], 1, "", 0, split) for split in pending]
 
+        if group.demerger:
+            timeline.append((group.demerger["txn_date"], 1, "", 0, group.demerger))
+
         # ponytail: one ledger call per trade, and `record_sell` re-reads the
         # holding's whole ledger to work out FIFO - O(n^2) reads on a sell-heavy
         # file. Going through `ledger` is the point (an imported trade books what
@@ -503,6 +653,25 @@ def apply(groups, *, owner, user):
         # multi-thousand-row import starts timing out, carry the lot state across
         # the loop per group rather than refetching it per sale.
         for _, _, _, _, item in sorted(timeline, key=lambda row: row[:4]):
+            if isinstance(item, dict) and "kept" in item:
+                Transaction.objects.create(
+                    investment=investment,
+                    kind=TransactionKind.DEMERGE,
+                    txn_date=item["txn_date"],
+                    quantity=ONE,
+                    price_per_unit=ZERO,
+                    charges=ZERO,
+                    amount=ZERO,
+                    ratio=item["kept"],
+                    notes=(
+                        f"{item['cost_percent']}% of cost moved to "
+                        f"{item['child_label']} on demerger"
+                    ),
+                    created_by=user,
+                )
+                demergers_posted += 1
+                continue
+
             if isinstance(item, dict):
                 ledger.record_split(
                     investment,
@@ -533,9 +702,15 @@ def apply(groups, *, owner, user):
             )
             posted += 1
 
+        # A sale already on file after the demerger date was priced on cost that
+        # has just left the holding.
+        if group.demerger:
+            ledger.rebook(investment)
+
     return {
         "trades_added": posted,
         "splits_added": splits_posted,
+        "demergers_added": demergers_posted,
         "holdings_created": len(created),
         "holdings_updated": len(updated),
         "created": [{"id": item.id, "name": item.name} for item in created],
@@ -561,7 +736,9 @@ def _create_holding(group, *, owner):
         name=(group.name or (security.name if security else "") or group.symbol)[:160],
         opened_on=min(
             trade.txn_date for trade in (group.fresh or [])
-        ) if group.fresh else min(split["txn_date"] for split in group.splits),
+        ) if group.fresh else min(
+            split["txn_date"] for split in (group.splits or [group.demerger])
+        ),
         notes=f"Imported from {', '.join(group.sources)}" if group.sources else "",
     )
     StockDetail.objects.create(

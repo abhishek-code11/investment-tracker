@@ -147,7 +147,9 @@ describe('ImportPage', () => {
     await screen.findByText('tradebook.csv');
     expect(imports.upload).toHaveBeenCalledTimes(1);
 
-    // The blocked instrument is the only one offered the form.
+    // The blocked instrument is the only one offered a way out, and it asks
+    // where the units came from before it asks anything else.
+    await userEvent.click(screen.getAllByRole('button', { name: /i bought them earlier/i })[0]);
     const dates = screen.getAllByLabelText(/bought on/i);
     await userEvent.type(dates[0], '2023-01-10');
     await userEvent.type(screen.getAllByLabelText(/units/i)[0], '5');
@@ -165,6 +167,35 @@ describe('ImportPage', () => {
       },
     ]);
     // It is a preview, not an import: nothing is committed by answering.
+    expect(imports.upload.mock.calls[1][1]).not.toMatchObject({ confirm: true });
+  });
+
+  it('sends a demerger for a blocked instrument, naming the holding it came out of', async () => {
+    await upload();
+    await screen.findByText('tradebook.csv');
+    expect(imports.upload).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(screen.getAllByRole('button', { name: /came from a demerger/i })[0]);
+    // Only instruments that actually bought something can be a parent.
+    await userEvent.selectOptions(screen.getAllByLabelText(/demerged from/i)[0], 'INFY');
+    await userEvent.type(screen.getAllByLabelText(/demerged on/i)[0], '2024-02-15');
+    await userEvent.type(screen.getAllByLabelText(/units received/i)[0], '44');
+    await userEvent.type(screen.getAllByLabelText(/share of cost/i)[0], '20');
+    await userEvent.click(screen.getAllByRole('button', { name: /^record demerger$/i })[0]);
+
+    expect(imports.upload).toHaveBeenCalledTimes(2);
+    expect(imports.upload.mock.calls[1][1].demergers).toEqual([
+      {
+        child_symbol: 'TCS',
+        child_isin: 'INE467B01029',
+        parent_symbol: 'INFY',
+        parent_isin: 'INE009A01021',
+        txn_date: '2024-02-15',
+        units: '44',
+        cost_percent: '20',
+      },
+    ]);
+    // Still a preview: naming it commits nothing.
     expect(imports.upload.mock.calls[1][1]).not.toMatchObject({ confirm: true });
   });
 

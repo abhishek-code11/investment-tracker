@@ -83,8 +83,15 @@ def record_buy(
     notes="",
     user=None,
     external_ref="",
+    amount=None,
 ):
-    """Add units to a position."""
+    """Add units to a position.
+
+    `amount` overrides the derived cost. Only a caller apportioning a known
+    total across several purchases needs it - a demerger splitting one cost
+    across the lots it came from - so that the parcels add back to that total
+    exactly instead of drifting a paisa per parcel.
+    """
     transaction = Transaction.objects.create(
         investment=investment,
         kind=TransactionKind.BUY,
@@ -92,13 +99,27 @@ def record_buy(
         quantity=quantity,
         price_per_unit=price_per_unit,
         charges=charges,
-        amount=metrics.money(quantity * price_per_unit + charges),
+        amount=metrics.money(quantity * price_per_unit + charges) if amount is None else amount,
         notes=notes,
         external_ref=external_ref,
         created_by=user,
     )
     sync_opened_on(investment)
     return transaction
+
+
+def rebook(investment):
+    """Recompute dependent sales, then bring status and dates back in step.
+
+    Anything that moves a figure an earlier sale was priced from has to run
+    this: the cost basis and gain frozen at sale time were derived from numbers
+    that have just changed, and leaving them reports a profit the ledger no
+    longer supports.
+    """
+    for sale in metrics.rebook_sales(ledger_of(investment)):
+        sale.save(update_fields=["cost_basis", "realized_gain", "amount"])
+    sync_status(investment)
+    sync_opened_on(investment)
 
 
 def record_split(
@@ -133,6 +154,99 @@ def record_split(
         created_by=user,
     )
     return transaction
+
+
+def open_lots_at(investment, on_date):
+    """The purchases still holding units on a date, with their cost by then.
+
+    Replaying only up to the date is what makes this the position *as it stood*:
+    a sale that came later has not eaten into these lots yet, and an adjustment
+    that came later has not moved their cost.
+    """
+    history = [txn for txn in ledger_of(investment) if txn.txn_date <= on_date]
+    return [lot for lot in metrics.build_lots(history)["lots"] if lot["remaining"] > 0]
+
+
+def record_demerger(parent, *, txn_date, child, units, cost_percent, user=None, notes=""):
+    """Move part of a holding's cost into the shares it was demerged into.
+
+    A demerger creates no cost, it divides cost that was already paid. The
+    parent keeps the rest, and the shares received carry what left - so the two
+    halves add back to what the holder actually spent, and neither is invented.
+
+    Each parcel of the new company is booked against the purchase it came out
+    of and **dated on that purchase's own day**, because the holding period of
+    demerged shares runs from when the original shares were bought. That is not
+    a nicety: it decides whether a sale is taxed as long term.
+
+    The proportion is the one the company declares in its scheme of
+    arrangement. Nothing here derives it - there is no feed for it, and a
+    derived proportion is a derived capital gain.
+
+    ponytail: the link between the two holdings is recorded in the notes on
+    each, not as a foreign key. The cost, the dates and the audit trail all
+    live in the rows; a key would buy navigation and cost an on_delete answer
+    that is wrong either way. Add one when a screen actually needs to walk it.
+    """
+    lots = open_lots_at(parent, txn_date)
+    if not lots:
+        raise ValueError("Nothing was held on that date, so there is no cost to divide.")
+    if not 0 < cost_percent < 100:
+        raise ValueError("The share of cost moving across must be above 0 and below 100.")
+    if units <= 0:
+        raise ValueError("Say how many units of the new company were received.")
+
+    kept = (Decimal("100") - Decimal(cost_percent)) / Decimal("100")
+    held_units = sum((lot["remaining"] for lot in lots), ZERO)
+    held_cost = metrics.money(sum((lot["remaining"] * lot["cost_per_unit"] for lot in lots), ZERO))
+    moving = held_cost - metrics.money(held_cost * kept)
+
+    label = notes or f"From the demerger of {parent.name} on {txn_date}"
+
+    # Apportion across the lots, the last one taking the remainder rather than
+    # its own rounded share, so the parcels add back to the stated totals
+    # exactly - the rule `metrics.gain_pieces` already follows.
+    spent, given = ZERO, ZERO
+    for index, lot in enumerate(lots):
+        last = index == len(lots) - 1
+        lot_cost = lot["remaining"] * lot["cost_per_unit"]
+        share = moving - spent if last else metrics.money(moving * lot_cost / held_cost)
+        parcel = units - given if last else metrics.qty(units * lot["remaining"] / held_units)
+        spent += share
+        given += parcel
+        if parcel <= 0:
+            continue
+        record_buy(
+            child,
+            txn_date=lot["txn"].txn_date,
+            quantity=parcel,
+            price_per_unit=metrics.qty(share / parcel),
+            charges=ZERO,
+            amount=share,
+            notes=label,
+            user=user,
+            external_ref="",
+        )
+
+    demerger = Transaction.objects.create(
+        investment=parent,
+        kind=TransactionKind.DEMERGE,
+        txn_date=txn_date,
+        quantity=Decimal("1"),
+        price_per_unit=ZERO,
+        charges=ZERO,
+        amount=ZERO,
+        ratio=kept,
+        notes=f"{cost_percent}% of cost moved to {child.name} on demerger",
+        created_by=user,
+    )
+
+    # Sales already booked after this date were priced on cost that has just
+    # left the holding. Sales before it are untouched, which is the whole point
+    # of dating the event rather than editing the purchases.
+    rebook(parent)
+    sync_status(child)
+    return demerger
 
 
 def record_sell(

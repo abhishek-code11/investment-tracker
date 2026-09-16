@@ -53,6 +53,16 @@ class TransactionKind(models.TextChoices):
     #: would book fictitious disposals and reset the holding period, so the
     #: importer collapses that pair into one of these.
     SPLIT = "SPLIT", "Split"
+    #: A demerger. Also not a trade, and the mirror image of a split: the units
+    #: held do not change, but part of what they cost leaves with the company
+    #: being spun off, and turns up as the cost of the shares received in it.
+    DEMERGE = "DEMERGE", "Demerger"
+
+
+#: Ledger events that adjust a position without any money moving and without
+#: anything being disposed of. Everything that branches on BUY-or-SELL has to
+#: let these through instead of guessing which one they resemble.
+ADJUSTMENTS = frozenset({TransactionKind.SPLIT, TransactionKind.DEMERGE})
 
 
 class ValuationSource(models.TextChoices):
@@ -122,7 +132,7 @@ class Transaction(models.Model):
     investment = models.ForeignKey(
         Investment, on_delete=models.CASCADE, related_name="transactions"
     )
-    kind = models.CharField(max_length=5, choices=TransactionKind.choices)
+    kind = models.CharField(max_length=10, choices=TransactionKind.choices)
     txn_date = models.DateField()
     quantity = models.DecimalField(**QUANTITY, validators=[MinValueValidator(Decimal("0.000001"))])
     price_per_unit = models.DecimalField(**PRICE, validators=[MinValueValidator(ZERO)])
@@ -131,8 +141,11 @@ class Transaction(models.Model):
         **MONEY,
         help_text="BUY: cash out (qty x price + charges). SELL: net proceeds (qty x price - charges).",
     )
-    #: SPLIT only: units after, per unit before. 10 for a 1:10 split, 0.5 for a
-    #: 2:1 consolidation. Null on a trade, where it would mean nothing.
+    #: What an adjustment does, read against its own kind. On a SPLIT: units
+    #: after, per unit before - 10 for a 1:10 split, 0.5 for a 2:1
+    #: consolidation. On a DEMERGE: the fraction of its cost the holding keeps,
+    #: so 0.82 when 18% of it left with the demerged company. Null on a trade,
+    #: where it would mean nothing.
     ratio = models.DecimalField(
         max_digits=12,
         decimal_places=6,
@@ -185,18 +198,21 @@ class Transaction(models.Model):
                 condition=models.Q(price_per_unit__gte=0), name="txn_price_non_negative"
             ),
             models.CheckConstraint(condition=models.Q(charges__gte=0), name="txn_charges_non_negative"),
-            # A split with no ratio, or a ratio of 1, would be a no-op row that
-            # silently did nothing to the position it claims to adjust.
+            # An adjustment with no ratio would be a row that silently did
+            # nothing to the position it claims to adjust; a ratio on a trade
+            # would be a number nothing reads.
             models.CheckConstraint(
-                condition=models.Q(kind="SPLIT", ratio__gt=0)
-                | (~models.Q(kind="SPLIT") & models.Q(ratio__isnull=True)),
-                name="txn_ratio_only_on_splits",
+                condition=models.Q(kind__in=["SPLIT", "DEMERGE"], ratio__gt=0)
+                | (~models.Q(kind__in=["SPLIT", "DEMERGE"]) & models.Q(ratio__isnull=True)),
+                name="txn_ratio_only_on_adjustments",
             ),
         ]
 
     def __str__(self):
         if self.kind == TransactionKind.SPLIT:
             return f"SPLIT 1:{self.ratio} on {self.txn_date}"
+        if self.kind == TransactionKind.DEMERGE:
+            return f"DEMERGE keeping {self.ratio} of cost on {self.txn_date}"
         return f"{self.kind} {self.quantity} @ {self.price_per_unit} on {self.txn_date}"
 
     @property
