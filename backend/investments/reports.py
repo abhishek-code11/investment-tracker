@@ -152,17 +152,33 @@ def value_timeline(investments, months=12, as_of=None):
         relevant = [inv for inv in investments if inv.opened_on <= point_date]
         if not relevant and not points:
             continue
-        totals = metrics.portfolio_totals(
-            # Amounts only: the chart plots three sums and reads no rate, so the
-            # per-holding XIRR at each of twelve month ends is pure waste.
-            [metrics.summarise(inv, as_of=point_date, with_returns=False) for inv in relevant]
-        )
+        # Amounts only: the chart plots three sums and reads no rate, so the
+        # per-holding XIRR at each of twelve month ends is pure waste.
+        summaries = [
+            metrics.summarise(inv, as_of=point_date, with_returns=False) for inv in relevant
+        ]
+        totals = metrics.portfolio_totals(summaries)
         points.append(
             {
                 "date": point_date,
                 "invested": totals["invested"],
                 "current_value": totals["current_value"],
                 "realized_gain": totals["realized_gain"],
+                # How much of that value is a stand-in rather than a price. A
+                # holding with no valuation on or before this date is carried at
+                # cost, and a chart that draws cost as market value invents a
+                # flat stretch followed by a jump on the day the first price was
+                # marked. The client needs this to say which part it is guessing.
+                "estimated": metrics.money(
+                    sum(
+                        (
+                            summary["current_value"]
+                            for summary in summaries
+                            if summary["valuation_source"] == "COST"
+                        ),
+                        ZERO,
+                    )
+                ),
             }
         )
     return points

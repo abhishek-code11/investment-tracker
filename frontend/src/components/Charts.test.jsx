@@ -13,6 +13,13 @@ const POINTS = [
 /** The axis gutter repeats the max and min, so read-out assertions scope to the caption. */
 const readout = () => within(document.querySelector('figcaption'));
 
+/** Months valued at cost because no price had been recorded yet. */
+const COST_FIRST = [
+  { date: '2026-07-31', invested: '100000.00', current_value: '100000.00', realized_gain: '0.00', estimated: '100000.00' },
+  { date: '2026-08-31', invested: '150000.00', current_value: '150000.00', realized_gain: '0.00', estimated: '150000.00' },
+  { date: '2026-09-13', invested: '150000.00', current_value: '171000.00', realized_gain: '0.00', estimated: '0.00' },
+];
+
 describe('TrendChart', () => {
   it('reads out the last month, and any other one from the keyboard', async () => {
     render(<TrendChart points={POINTS} />);
@@ -71,6 +78,43 @@ describe('TrendChart', () => {
 
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByText(`+${currencyCompact(66000)}`)).not.toBeInTheDocument();
+  });
+
+  it('scales the axis to the data rather than pinning it to zero', () => {
+    // Values in the lakhs measured from zero are a flat line in the top tenth
+    // of the plot, which is exactly the movement the chart exists to show.
+    render(<TrendChart points={POINTS} />);
+    expect(screen.queryByText('₹0')).not.toBeInTheDocument();
+    // 171000 high, 100000 low, padded by 6% of the span they cover.
+    expect(screen.getByText(currencyCompact(175260))).toBeInTheDocument();
+  });
+
+  it('says which months are carried at cost rather than priced', () => {
+    render(<TrendChart points={COST_FIRST} />);
+    // The date it names is the first priced month, not the last cost one.
+    expect(
+      screen.getByText(`Dashed until ${formatDate('2026-09-13')} — no price was recorded before then, so those months are carried at cost.`),
+    ).toBeInTheDocument();
+  });
+
+  it('says so plainly when nothing has ever been priced', () => {
+    const all = COST_FIRST.map((point) => ({ ...point, estimated: point.current_value }));
+    render(<TrendChart points={all} />);
+    expect(screen.getByText(/what you paid, not what it is worth/i)).toBeInTheDocument();
+  });
+
+  it('discloses a partly unpriced month, which is the usual case', () => {
+    // A few holdings with no price yet, carried at cost inside a real total:
+    // nothing about the line shows it, and the step when the price arrives
+    // reads as a market move.
+    const partly = [
+      { ...COST_FIRST[0], current_value: '100000.00', estimated: '9000.00' },
+      { ...COST_FIRST[1], current_value: '150000.00', estimated: '12000.00' },
+      { ...COST_FIRST[2], estimated: '0.00' },
+    ];
+    render(<TrendChart points={partly} />);
+    expect(screen.getByText(/up to 9% of the value was carried at cost/i)).toBeInTheDocument();
+    expect(screen.getByText(/the price arriving rather than the market moving/i)).toBeInTheDocument();
   });
 
   it('plots the gain those two lines imply', () => {

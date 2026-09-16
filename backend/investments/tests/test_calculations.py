@@ -642,3 +642,77 @@ class ReturnsOnRealHoldingsTests(TestCase):
         # But it does sit between the best and the worst holding.
         self.assertGreater(totals["returns"]["xirr"], each[0])
         self.assertLess(totals["returns"]["xirr"], each[1])
+
+
+class MonthEndTests(SimpleTestCase):
+    """The dates the value chart is plotted against."""
+
+    def test_the_newest_point_is_today_not_the_end_of_this_month(self):
+        # A chart drawn out to a future month end would plot a value nobody has.
+        anchor = date(2026, 9, 16)
+        self.assertEqual(reports._month_end(anchor, 0), anchor)
+
+    def test_earlier_points_are_calendar_month_ends(self):
+        anchor = date(2026, 9, 16)
+        self.assertEqual(reports._month_end(anchor, 1), date(2026, 8, 31))
+        self.assertEqual(reports._month_end(anchor, 9), date(2025, 12, 31))
+
+    def test_february_and_the_year_boundary(self):
+        self.assertEqual(reports._month_end(date(2024, 3, 15), 1), date(2024, 2, 29))
+        self.assertEqual(reports._month_end(date(2025, 3, 15), 1), date(2025, 2, 28))
+        self.assertEqual(reports._month_end(date(2026, 1, 10), 1), date(2025, 12, 31))
+
+
+class TimelineProvenanceTests(TestCase):
+    """What the value chart is entitled to claim about the past.
+
+    A month with no price recorded on or before it is carried at cost. The
+    chart has to be able to tell those months from priced ones, or it draws a
+    flat stretch and a step and lets them be read as a gain.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
+            username="tl", email="tl@i.test", password=PASSWORD
+        )
+
+    def holding(self, priced_on=None):
+        investment = Investment.objects.create(
+            owner=self.user, category=Category.STOCK, name="Infosys",
+            opened_on=date(2026, 1, 5),
+        )
+        StockDetail.objects.create(investment=investment, symbol="INFY")
+        Transaction.objects.create(
+            investment=investment, kind=TransactionKind.BUY, txn_date=date(2026, 1, 5),
+            quantity=D("10"), price_per_unit=D("1000"), charges=D("0"),
+            amount=D("10000.00"),
+        )
+        if priced_on is not None:
+            Valuation.objects.create(
+                investment=investment, as_of=priced_on, price_per_unit=D("1400"),
+                source=ValuationSource.MANUAL,
+            )
+        return list(reports.loaded(Investment.objects.filter(pk=investment.pk)))
+
+    def test_months_before_the_first_price_report_their_value_as_estimated(self):
+        points = reports.value_timeline(
+            self.holding(priced_on=date(2026, 5, 20)), months=8, as_of=date(2026, 8, 20)
+        )
+        by_date = {point["date"]: point for point in points}
+
+        before = by_date[date(2026, 3, 31)]
+        self.assertEqual(before["current_value"], D("10000.00"))  # cost, not a price
+        self.assertEqual(before["estimated"], before["current_value"])
+
+        after = by_date[date(2026, 6, 30)]
+        self.assertEqual(after["current_value"], D("14000.00"))
+        self.assertEqual(after["estimated"], D("0.00"))
+
+    def test_with_no_price_at_all_every_point_is_estimated(self):
+        points = reports.value_timeline(
+            self.holding(), months=4, as_of=date(2026, 8, 20)
+        )
+        self.assertTrue(points)
+        for point in points:
+            self.assertEqual(point["estimated"], point["current_value"])
