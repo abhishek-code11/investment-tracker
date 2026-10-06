@@ -403,6 +403,52 @@ class UserManagementScopeTests(APITestCase):
         self.as_user(self.root)
         self.assertEqual(self.search("nobody-by-that-name"), set())
 
+    # --- deleting ---------------------------------------------------------
+
+    def delete(self, user):
+        return self.client.delete(reverse("user-detail", args=[user.id]))
+
+    def test_family_admin_deletes_an_account_in_their_family(self):
+        self.as_user(self.sharma_admin)
+        self.assertEqual(self.delete(self.alice).status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(User.objects.filter(pk=self.alice.pk).exists())
+
+    def test_super_admin_deletes_across_families(self):
+        self.as_user(self.root)
+        self.assertEqual(self.delete(self.meera).status_code, status.HTTP_204_NO_CONTENT)
+
+    def test_family_admin_cannot_delete_in_another_family(self):
+        self.as_user(self.sharma_admin)
+        self.assertEqual(self.delete(self.meera).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertTrue(User.objects.filter(pk=self.meera.pk).exists())
+
+    def test_member_cannot_delete_anyone(self):
+        self.as_user(self.alice)
+        self.assertEqual(self.delete(self.sharma_admin).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_nobody_can_delete_themselves(self):
+        self.as_user(self.root)
+        self.assertEqual(self.delete(self.root).status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_family_admin_cannot_delete_a_super_admin_in_their_family(self):
+        planted = User.objects.create_user(
+            username="planted", email="planted@example.test", password=PASSWORD,
+            role=Role.SUPER_ADMIN, family=self.sharmas,
+        )
+        self.as_user(self.sharma_admin)
+        self.assertEqual(self.delete(planted).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(User.objects.filter(pk=planted.pk).exists())
+
+    def test_an_account_that_owns_holdings_is_kept(self):
+        Investment.objects.create(
+            owner=self.alice, category="STOCK", name="Alice ITC", opened_on="2024-01-01"
+        )
+        self.as_user(self.sharma_admin)
+        response = self.delete(self.alice)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("1 investment", response.json()["detail"])
+        self.assertTrue(User.objects.filter(pk=self.alice.pk).exists())
+
 
 class FamilyAdminApiTests(APITestCase):
     @classmethod

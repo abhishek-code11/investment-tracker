@@ -103,4 +103,5 @@ export const users = {
   update: (id, payload) => api.patch(`/users/${id}/`, payload),
   resetPassword: (id, new_password) =>
     api.post(`/users/${id}/reset-password/`, { new_password }),
+  remove: (id) => api.delete(`/users/${id}/`),
 };
