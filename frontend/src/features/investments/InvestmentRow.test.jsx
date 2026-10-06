@@ -60,6 +60,21 @@ describe('InvestmentRow', () => {
     expect(screen.getByText(/Alice/)).toBeInTheDocument();
   });
 
+  it('shows what went in and came back for a closed holding, not zeros', () => {
+    render(
+      <InvestmentRow
+        investment={investment(
+          { status: 'SOLD', status_display: 'Sold' },
+          { invested: '0.00', current_value: '0.00', total_invested: '954.00', total_proceeds: '630.00' },
+        )}
+        onOpen={() => {}}
+      />,
+    );
+    expect(screen.getByText(/Invested .*954/)).toBeInTheDocument();
+    expect(screen.getByText(/630/)).toBeInTheDocument();
+    expect(screen.getByText('realised')).toBeInTheDocument();
+  });
+
   it('opens the investment when activated', async () => {
     const onOpen = vi.fn();
     render(<InvestmentRow investment={investment()} onOpen={onOpen} />);

@@ -202,10 +202,11 @@ class AdminEndpointTests(BaseAPITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
-    def test_accounts_cannot_be_deleted(self):
+    def test_an_account_without_holdings_can_be_deleted(self):
+        # The holdings-kept case and the scope rules live in test_families.
         self.login(self.admin)
         response = self.client.delete(reverse("user-detail", args=[self.bob.id]))
-        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
 
     def test_user_report_lists_every_member(self):
         self.create_investment(self.alice)

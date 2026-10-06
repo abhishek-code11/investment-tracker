@@ -51,6 +51,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
+    "drf_spectacular",
     "corsheaders",
     "accounts",
     "investments",
@@ -163,6 +164,20 @@ REST_FRAMEWORK = {
     },
     "EXCEPTION_HANDLER": "config.exceptions.api_exception_handler",
     "COERCE_DECIMAL_TO_STRING": True,
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+}
+
+# Generated from the code at /api/schema/, browsable at /api/docs/ (sign in first:
+# the docs are behind the same session auth as the API they describe).
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Investment Tracker API",
+    "DESCRIPTION": (
+        "Session-cookie auth with CSRF (`X-CSRFToken`). Money is a decimal string. "
+        'Errors share one envelope: `{"detail": str, "errors": {field: [msg]}}`.'
+    ),
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAuthenticated"],
 }
 
 # A test run is not a network. The suite makes hundreds of writes in a few

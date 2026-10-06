@@ -4,9 +4,21 @@ import { currency, formatDate, percent, toneOf } from '../../utils/format';
 
 const statusTone = { ACTIVE: 'accent', SOLD: 'neutral', MATURED: 'neutral', CLOSED: 'neutral' };
 
+/**
+ * A closed holding has nothing left, so "cost held" and "value now" are both 0. Show
+ * what went in and what came back instead, as the detail page does.
+ */
+function figures(investment) {
+  const m = investment.metrics;
+  return investment.status === 'ACTIVE'
+    ? { invested: m.invested, value: m.current_value, closed: false }
+    : { invested: m.total_invested, value: m.total_proceeds, closed: true };
+}
+
 /** Card row - the primary presentation on phones. */
 export function InvestmentRow({ investment, showOwner, onOpen }) {
   const { metrics: m } = investment;
+  const f = figures(investment);
   return (
     <button className="row-card" onClick={onOpen} type="button">
       <div className="row-card-top">
@@ -26,14 +38,15 @@ export function InvestmentRow({ investment, showOwner, onOpen }) {
         </div>
         <div style={{ textAlign: 'right', flex: '0 0 auto' }}>
           <div className="num" style={{ fontWeight: 600 }}>
-            {currency(m.current_value)}
+            {currency(f.value)}
           </div>
+          {f.closed && <div className="faint">realised</div>}
           <div className="faint">{m.holding_period.label}</div>
         </div>
       </div>
 
       <div className="row-card-bottom">
-        <span className="muted num">Invested {currency(m.invested)}</span>
+        <span className="muted num">Invested {currency(f.invested)}</span>
         <Delta amount={m.total_gain} pct={m.return_pct} />
       </div>
 
@@ -58,6 +71,7 @@ export function InvestmentRow({ investment, showOwner, onOpen }) {
 export function InvestmentTableRow({ investment, showOwner, onOpen }) {
   const { metrics: m } = investment;
   const tone = toneOf(m.total_gain);
+  const f = figures(investment);
 
   return (
     <tr onClick={onOpen} tabIndex={0} onKeyDown={(event) => event.key === 'Enter' && onOpen()}>
@@ -78,9 +92,10 @@ export function InvestmentTableRow({ investment, showOwner, onOpen }) {
         </div>
       </td>
       {showOwner && <td>{investment.owner_name}</td>}
-      <td className="align-right num">{currency(m.invested)}</td>
+      <td className="align-right num">{currency(f.invested)}</td>
       <td className="align-right num">
-        {currency(m.current_value)}
+        {currency(f.value)}
+        {f.closed && <div className="faint">realised</div>}
         {m.valuation_source === 'COST' && (
           <div className="faint">at cost</div>
         )}
