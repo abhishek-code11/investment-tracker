@@ -173,14 +173,14 @@ export function UsersPage() {
   );
 }
 
-const MEMBER_ROLE = { value: 'MEMBER', label: 'Family member — sees only their own investments' };
+const MEMBER_ROLE = { value: 'MEMBER', label: 'Family member: sees only their own investments' };
 const FAMILY_ADMIN_ROLE = {
   value: 'FAMILY_ADMIN',
-  label: 'Family admin — sees and manages their whole family',
+  label: 'Family admin: sees and manages their whole family',
 };
 const SUPER_ADMIN_ROLE = {
   value: 'SUPER_ADMIN',
-  label: 'Super admin — sees and manages every family',
+  label: 'Super admin: sees and manages every family',
 };
 
 function MemberForm({ member, onClose, onDone }) {
@@ -330,8 +330,8 @@ function MemberForm({ member, onClose, onDone }) {
             error={fieldError('is_active')}
             onChange={set('is_active')}
             options={[
-              { value: 'true', label: 'Active — can sign in' },
-              { value: 'false', label: 'Disabled — cannot sign in' },
+              { value: 'true', label: 'Active: can sign in' },
+              { value: 'false', label: 'Disabled: cannot sign in' },
             ]}
           />
         )}

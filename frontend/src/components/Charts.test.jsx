@@ -93,7 +93,7 @@ describe('TrendChart', () => {
     render(<TrendChart points={COST_FIRST} />);
     // The date it names is the first priced month, not the last cost one.
     expect(
-      screen.getByText(`Dashed until ${formatDate('2026-09-13')} — no price was recorded before then, so those months are carried at cost.`),
+      screen.getByText(`Dashed until ${formatDate('2026-09-13')}: no price was recorded before then, so those months are carried at cost.`),
     ).toBeInTheDocument();
   });
 

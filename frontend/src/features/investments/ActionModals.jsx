@@ -243,7 +243,7 @@ export function SellModal({ investment, open, onClose, onDone, initialLot = null
             value={lotId}
             onChange={(event) => chooseLot(event.target.value)}
             options={[
-              { value: '', label: `Everything — ${formatQuantity(held)} units, oldest first` },
+              { value: '', label: `Everything: ${formatQuantity(held)} units, oldest first` },
               ...lots.map((lot) => ({
                 value: String(lot.id),
                 label: `${formatQuantity(lot.units_remaining)} bought ${formatDate(lot.txn_date)} @ ${currency(lot.price_per_unit, { paise: true })}`,
@@ -333,7 +333,7 @@ export function SellModal({ investment, open, onClose, onDone, initialLot = null
         )}
         {!isFull && !isFd && (
           <Alert tone="info">
-            Partial sale — {formatQuantity(toNumber(sellable) - toNumber(form.quantity))} units stay
+            Partial sale: {formatQuantity(toNumber(sellable) - toNumber(form.quantity))} units stay
             with you.
           </Alert>
         )}
@@ -401,7 +401,7 @@ export function PriceModal({ investment, open, onClose, onDone }) {
             save rather than letting it come as a surprise afterwards. */}
         <Alert tone="info">
           {gold.byWeight
-            ? 'This is the rate for the metal, so it applies to every holding of it — each scaled by its own purity.'
+            ? 'This is the rate for the metal, so it applies to every holding of it, each scaled by its own purity.'
             : 'This applies to every holding priced off the same market.'}
         </Alert>
         <DateInput label="As of" required max={today()} value={form.as_of}
@@ -529,7 +529,7 @@ export function CloseModal({ investment, open, onClose, onDone }) {
       open={open}
       onClose={onClose}
       title="Close without a sale"
-      description="Use this when a holding ended without money coming back — transferred, lapsed or written off."
+      description="Use this when a holding ended without money coming back: transferred, lapsed or written off."
     >
       <form onSubmit={onSubmit} className="stack" noValidate>
         {action.error && <Alert>{action.error}</Alert>}

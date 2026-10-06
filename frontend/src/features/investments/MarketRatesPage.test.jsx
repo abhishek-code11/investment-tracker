@@ -148,6 +148,6 @@ describe('MarketRatesPage', () => {
     await userEvent.type(gold, '150000');
     await userEvent.click(await screen.findByRole('button', { name: /save 1 rate/i }));
 
-    expect(await screen.findByText(/Gold — Too many attempts\./)).toBeInTheDocument();
+    expect(await screen.findByText(/Gold: Too many attempts\./)).toBeInTheDocument();
   });
 });

@@ -847,9 +847,15 @@ select.control {
   cursor: pointer;
 }
 
-/* The native picker indicator is dark-on-dark otherwise. */
+/* A white calendar glyph in dark mode. The native indicator's colour depends on the browser
+   (it may or may not follow color-scheme), so inverting it can leave it dark-on-dark. Drawing our
+   own icon is the one way to be sure. Firefox has no such pseudo-element and follows color-scheme. */
 :root[data-theme='dark'] input[type='date']::-webkit-calendar-picker-indicator {
-  filter: invert(1) opacity(0.65);
+  filter: none;
+  opacity: 1;
+  cursor: pointer;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4' width='18' height='18' rx='2'/%3E%3Cpath d='M16 2v4M8 2v4M3 10h18'/%3E%3C/svg%3E")
+    center / 16px no-repeat;
 }
 
 textarea.control {

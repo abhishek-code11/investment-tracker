@@ -106,7 +106,7 @@ export function InvestmentsPage() {
       )}
       {results.length > 0 && (
         <span className="faint">
-          Prices you keep by hand live on <Link to="/market-rates">Market rates</Link> — one rate
+          Prices you keep by hand live on <Link to="/market-rates">Market rates</Link>: one rate
           per market, applied across every holding on it.
         </span>
       )}

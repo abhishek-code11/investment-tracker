@@ -133,7 +133,7 @@ export function MarketRatesPage() {
   return (
     <div className="stack" style={{ paddingTop: 16 }}>
       <p className="faint" style={{ maxWidth: '58ch' }}>
-        Enter a rate once and it applies to every holding priced off that market — each scaled
+        Enter a rate once and it applies to every holding priced off that market, each scaled
         by its own purity. Listed shares, funds and ETFs are usually better fetched live from{' '}
         <Link to="/investments">Investments</Link>.
       </p>
@@ -145,7 +145,7 @@ export function MarketRatesPage() {
       )}
       {result?.failed?.length > 0 && (
         <Alert tone="warning">
-          {result.failed.map((row) => `${row.name} — ${row.message}`).join('; ')}
+          {result.failed.map((row) => `${row.name}: ${row.message}`).join('; ')}
         </Alert>
       )}
       {result && !result.applied.length && !result.failed.length && (
@@ -326,7 +326,7 @@ function RateRow({ group, row, changed, onChange }) {
       {move !== null && (
         <div className="faint" style={{ marginTop: 6 }}>
           <span className={`num tone-${toneOf(move)}`}>{percent(move)}</span> against the rate on
-          file — {basisWord(row.basis)}
+          file, {basisWord(row.basis)}
         </div>
       )}
     </Card>

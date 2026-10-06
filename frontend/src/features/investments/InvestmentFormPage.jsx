@@ -259,7 +259,7 @@ export function InvestmentFormPage({ mode = 'create' }) {
         {prefill && (
           <Alert tone="info">
             Copied from {prefill.name || 'an existing investment'}. Nothing is created until you
-            save — check the dates and amounts.
+            save, so check the dates and amounts.
           </Alert>
         )}
         {editing && (
@@ -365,7 +365,7 @@ export function InvestmentFormPage({ mode = 'create' }) {
                 hint="Every instalment from this date to today is worked out and recorded for you."
               />
               <Alert tone="info">
-                Each instalment is priced at the NAV published on its own date — you do not need
+                Each instalment is priced at the NAV published on its own date, so you do not need
                 to enter units or NAV yourself.
               </Alert>
             </div>

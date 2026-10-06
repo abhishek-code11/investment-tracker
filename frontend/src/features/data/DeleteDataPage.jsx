@@ -110,7 +110,7 @@ export function DeleteDataPage() {
   return (
     <div className="stack" style={{ paddingTop: 16 }}>
       <p className="faint" style={{ maxWidth: '62ch' }}>
-        Take holdings off the books — a few of them, or every one in a portfolio.
+        Take holdings off the books: a few of them, or every one in a portfolio.
       </p>
 
       <Card>
@@ -120,7 +120,7 @@ export function DeleteDataPage() {
 
         <Alert tone="warning">
           Deleting a holding removes its trades and any gain already booked against them. There is no
-          undo — export or import what you want to keep first.
+          undo, so export or import what you want to keep first.
         </Alert>
 
         {isAdmin && (
@@ -234,7 +234,7 @@ export function DeleteDataPage() {
 
         <div className="danger-zone">
           <p className="faint" style={{ marginBottom: 8 }}>
-            Or clear the lot in one go — closed and sold positions included.
+            Or clear the lot in one go, closed and sold positions included.
           </p>
           <Button variant="danger" onClick={() => setConfirming('all')}>
             Erase {scopeWords}

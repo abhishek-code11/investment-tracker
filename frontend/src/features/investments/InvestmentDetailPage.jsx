@@ -281,7 +281,7 @@ export function InvestmentDetailPage() {
               <div className="stat" key={item.key}>
                 <div className="stat-label">{item.label}</div>
                 <div className={`stat-value num tone-${toneOf(m.returns[item.key])}`}>
-                  {m.returns[item.key] === null ? '—' : percent(m.returns[item.key])}
+                  {m.returns[item.key] === null ? '-' : percent(m.returns[item.key])}
                 </div>
                 <div className="faint">{item.hint}</div>
               </div>
@@ -314,7 +314,7 @@ export function InvestmentDetailPage() {
             </Row>
           </dl>
           <p className="faint" style={{ marginTop: 10 }}>
-            Calculated from the contracted rate — not a market price. Record the actual credit when the
+            Calculated from the contracted rate, not a market price. Record the actual credit when the
             deposit closes.
           </p>
         </Card>
@@ -373,7 +373,7 @@ export function InvestmentDetailPage() {
           <span className="faint">{investment.transactions.length} recorded</span>
         </div>
         <p className="faint" style={{ marginBottom: 6 }}>
-          Entered something wrongly? Correct or remove any row — the returns are recalculated.
+          Entered something wrongly? Correct or remove any row and the returns are recalculated.
         </p>
         <div>
           {[...investment.transactions].reverse().map((txn) => {
@@ -576,7 +576,7 @@ export function InvestmentDetailPage() {
       )}
       {dialog?.type === 'demerge' && (
         <DemergerModal investment={investment} open onClose={() => setDialog(null)}
-          onDone={(updated) => applyUpdate(updated, 'Demerger recorded — the cost has moved across.')} />
+          onDone={(updated) => applyUpdate(updated, 'Demerger recorded. The cost has moved across.')} />
       )}
       {dialog?.type === 'close' && (
         <CloseModal investment={investment} open onClose={() => setDialog(null)}

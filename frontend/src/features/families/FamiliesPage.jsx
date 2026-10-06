@@ -208,7 +208,7 @@ function FamilyForm({ family, onClose, onDone }) {
           value={form.notes}
           error={fieldError('notes')}
           onChange={set('notes')}
-          hint="Optional — anything worth remembering about this household."
+          hint="Optional. Anything worth remembering about this household."
         />
         {editing && (
           <SelectInput
@@ -218,7 +218,7 @@ function FamilyForm({ family, onClose, onDone }) {
             onChange={set('is_active')}
             options={[
               { value: 'true', label: 'Active' },
-              { value: 'false', label: 'Inactive — kept for its history' },
+              { value: 'false', label: 'Inactive, kept for its history' },
             ]}
           />
         )}

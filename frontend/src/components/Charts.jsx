@@ -169,7 +169,7 @@ export function TrendChart({ points, height = 150, mode = 'value' }) {
   const uid = useId().replace(/:/g, '');
 
   if (!points || points.length < 2) {
-    return <p className="faint">Not enough history yet — this fills in as months pass.</p>;
+    return <p className="faint">Not enough history yet. This fills in as months pass.</p>;
   }
 
   const rows = points.map((point) => {
@@ -615,11 +615,11 @@ export function TrendChart({ points, height = 150, mode = 'value' }) {
             {allGuessed
               ? 'No price has been recorded yet, so this is what you paid, not what it is worth.'
               : guessedRun > 0
-                ? `Dashed until ${formatDate(rows[guessedRun].date)} — no price was recorded `
+                ? `Dashed until ${formatDate(rows[guessedRun].date)}: no price was recorded `
                   + 'before then, so those months are carried at cost.'
                 : `Up to ${Math.round(guessedShare * 100)}% of the value was carried at cost`
                   + `${firstPriced > 0 ? ` before ${formatDate(rows[firstPriced].date)}` : ''}`
-                  + ' — some holdings had no price recorded then, so a step there may be the'
+                  + '. Some holdings had no price recorded then, so a step there may be the'
                   + ' price arriving rather than the market moving.'}
           </p>
         )}

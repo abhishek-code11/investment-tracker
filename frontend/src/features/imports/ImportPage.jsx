@@ -161,7 +161,7 @@ export function ImportPage() {
     <div className="stack" style={{ paddingTop: 16 }}>
       <p className="faint" style={{ maxWidth: '62ch' }}>
         Upload tradebooks from Zerodha (Kite) or Upstox and every share trade in them becomes part
-        of your ledger — matched to holdings you already have, and dated as it actually happened.
+        of your ledger, matched to holdings you already have, and dated as it actually happened.
         Pick as many files as you like; they are read as one batch. Nothing is written until you
         say so.
       </p>
@@ -189,7 +189,7 @@ export function ImportPage() {
           />
           <span className="field-hint">
             Zerodha: Console → Reports → Tradebook. Upstox: Reports → Trades. Several files at once
-            is fine — a sale in one finds the shares another bought. Charges are not in a tradebook,
+            is fine: a sale in one finds the shares another bought. Charges are not in a tradebook,
             so imported trades carry none.
           </span>
         </div>
@@ -283,20 +283,20 @@ export function ImportPage() {
             {totals.blocked > 0 && (
               <p className="faint" style={{ marginTop: 6 }}>
                 {totals.blocked} {totals.blocked === 1 ? 'instrument was' : 'instruments were'}{' '}
-                left out — each says why below.
+                left out. Each says why below.
               </p>
             )}
             {totals.demergers > 0 && (
               <p className="faint" style={{ marginTop: 6 }}>
                 {totals.demergers}{' '}
-                {totals.demergers === 1 ? 'demerger divides a holding' : 'demergers divide holdings'}{' '}
-                — the cost moves across rather than being counted twice.
+                {totals.demergers === 1 ? 'demerger divides a holding' : 'demergers divide holdings'}.{' '}
+                The cost moves across rather than being counted twice.
               </p>
             )}
             {totals.splits > 0 && (
               <p className="faint" style={{ marginTop: 6 }}>
                 {totals.splits} stock {totals.splits === 1 ? 'split was' : 'splits were'} recognised
-                and recorded as {totals.splits === 1 ? 'a split' : 'splits'} — your broker writes
+                and recorded as {totals.splits === 1 ? 'a split' : 'splits'}. Your broker writes
                 one as a sale of the whole holding and a repurchase, which would report a disposal
                 that never happened.
               </p>
@@ -314,7 +314,7 @@ export function ImportPage() {
           {applied ? (
             <Alert tone="success">
               Imported {applied.trades_added}{' '}
-              {applied.trades_added === 1 ? 'trade' : 'trades'} — {applied.holdings_created} new{' '}
+              {applied.trades_added === 1 ? 'trade' : 'trades'}: {applied.holdings_created} new{' '}
               {applied.holdings_created === 1 ? 'holding' : 'holdings'}, {applied.holdings_updated}{' '}
               updated. <Link to="/investments">See your investments</Link>, then refresh prices to
               value them.
@@ -380,7 +380,7 @@ function PreviewTable({ preview, applied, onAddOpening, onAddDemerger, busy }) {
     })),
     ...preview.row_problems.map((problem, position) => ({
       id: `row-${problem.row}-${position}`,
-      symbol: problem.symbol || '—',
+      symbol: problem.symbol || '-',
       name: `Row ${problem.row}`,
       action: 'ERROR',
       trades: 0,
@@ -566,7 +566,7 @@ function PreviewTable({ preview, applied, onAddOpening, onAddDemerger, busy }) {
 const periodOf = (entry) =>
   entry.first
     ? `${formatDate(entry.first)}${entry.last !== entry.first ? ` – ${formatDate(entry.last)}` : ''}`
-    : '—';
+    : '-';
 
 /** One line of the file on a phone. */
 function EntryCard({ entry, showSource, onAddOpening, onAddDemerger, parents, busy }) {
@@ -589,7 +589,7 @@ function EntryCard({ entry, showSource, onAddOpening, onAddDemerger, parents, bu
       )}
       {entry.splits.map((split) => (
         <div className="row-card-bottom faint" key={split.txn_date}>
-          1:{Number(split.ratio)} split on {formatDate(split.txn_date)} — recorded as a split, not
+          1:{Number(split.ratio)} split on {formatDate(split.txn_date)}, recorded as a split, not
           a sale.
         </div>
       ))}
@@ -847,7 +847,7 @@ function EntryRow({ entry, showSource, onAddOpening, onAddDemerger, parents, bus
         )}
         {entry.splits.map((split) => (
           <div className="faint" style={{ marginTop: 4 }} key={split.txn_date}>
-            1:{Number(split.ratio)} split on {formatDate(split.txn_date)} — recorded as a split,
+            1:{Number(split.ratio)} split on {formatDate(split.txn_date)}, recorded as a split,
             not a sale.
           </div>
         ))}
@@ -871,16 +871,16 @@ function EntryRow({ entry, showSource, onAddOpening, onAddDemerger, parents, bus
         <Badge tone={action.tone}>{action.text}</Badge>
       </td>
       <td className="align-right">
-        <span className="num">{entry.trades || '—'}</span>
+        <span className="num">{entry.trades || '-'}</span>
         {entry.duplicates > 0 && <div className="faint">{entry.duplicates} on file</div>}
       </td>
-      <td className="align-right num">{entry.buys > 0 ? quantity(entry.unitsIn) : '—'}</td>
-      <td className="align-right num">{entry.sells > 0 ? quantity(entry.unitsOut) : '—'}</td>
-      <td className="align-right num">{entry.invested ? currency(entry.invested) : '—'}</td>
+      <td className="align-right num">{entry.buys > 0 ? quantity(entry.unitsIn) : '-'}</td>
+      <td className="align-right num">{entry.sells > 0 ? quantity(entry.unitsOut) : '-'}</td>
+      <td className="align-right num">{entry.invested ? currency(entry.invested) : '-'}</td>
       <td className="faint" style={{ whiteSpace: 'nowrap' }}>
         {periodOf(entry)}
       </td>
-      {showSource && <td className="faint">{entry.sources.join(', ') || '—'}</td>}
+      {showSource && <td className="faint">{entry.sources.join(', ') || '-'}</td>}
     </tr>
   );
 }

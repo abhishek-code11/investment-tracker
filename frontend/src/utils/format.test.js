@@ -36,7 +36,7 @@ describe('percent', () => {
   });
 
   it('shows a dash when the backend could not compute one', () => {
-    expect(percent(null)).toBe('—');
+    expect(percent(null)).toBe('-');
   });
 });
 
@@ -55,6 +55,6 @@ describe('formatDate', () => {
   });
 
   it('handles a missing date', () => {
-    expect(formatDate(null)).toBe('—');
+    expect(formatDate(null)).toBe('-');
   });
 });

@@ -88,7 +88,7 @@ export function SipCard({ investment, onPosted }) {
         <div style={{ marginTop: 12 }}>
           <Alert tone="warning">
             {sip.pending_count} {sip.pending_count === 1 ? 'instalment is' : 'instalments are'} due
-            and not recorded — about {currency(sip.pending_amount)} in total.
+            and not recorded, about {currency(sip.pending_amount)} in total.
           </Alert>
 
           {!preview ? (
@@ -128,7 +128,7 @@ export function SipCard({ investment, onPosted }) {
 
               <p className="faint" style={{ marginTop: 8 }}>
                 Each is priced at the NAV published on its own date, so the units are what you
-                actually bought. Skip this if a mandate bounced — you can record the rest by hand.
+                actually bought. Skip this if a mandate bounced; you can record the rest by hand.
               </p>
 
               <div className="row" style={{ gap: 8, marginTop: 10 }}>
@@ -148,7 +148,7 @@ export function SipCard({ investment, onPosted }) {
 
       {sip.has_schedule && sip.pending_count === 0 && (
         <p className="faint" style={{ marginTop: 8 }}>
-          Up to date — every instalment due so far is recorded.
+          Up to date. Every instalment due so far is recorded.
         </p>
       )}
     </Card>

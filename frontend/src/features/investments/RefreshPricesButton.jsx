@@ -50,7 +50,7 @@ export function RefreshPricesButton({ params, onRefreshed }) {
           )}
           {(report.sip_problems || []).length > 0 && (
             <Alert tone="warning">
-              {report.sip_problems.map((row) => `${row.name} — ${row.reason}`).join('; ')}
+              {report.sip_problems.map((row) => `${row.name}: ${row.reason}`).join('; ')}
             </Alert>
           )}
           {updated > 0 && (
@@ -69,7 +69,7 @@ export function RefreshPricesButton({ params, onRefreshed }) {
           {failed.length > 0 && (
             <Alert tone="warning">
               Could not price {failed.length}{' '}
-              {failed.length === 1 ? 'holding' : 'holdings'}: {failed.map((row) => `${row.name} — ${row.reason}`).join('; ')}
+              {failed.length === 1 ? 'holding' : 'holdings'}: {failed.map((row) => `${row.name}: ${row.reason}`).join('; ')}
             </Alert>
           )}
         </>

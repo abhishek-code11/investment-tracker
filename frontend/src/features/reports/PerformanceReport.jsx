@@ -145,7 +145,7 @@ export function PerformanceReport({ owner, family }) {
             <div>
               <strong style={{ fontSize: 14 }}>Whole portfolio</strong>
               <div className="faint">
-                Every holding, unfiltered — a rate cannot be averaged across a subset.
+                Every holding, unfiltered; a rate cannot be averaged across a subset.
               </div>
             </div>
             <div className="row" style={{ gap: 18 }}>
@@ -156,7 +156,7 @@ export function PerformanceReport({ owner, family }) {
                     className={`num tone-${toneOf(portfolio[item.key])}`}
                     style={{ fontWeight: 620, fontSize: 15 }}
                   >
-                    {portfolio[item.key] === null ? '—' : percent(portfolio[item.key])}
+                    {portfolio[item.key] === null ? '-' : percent(portfolio[item.key])}
                   </div>
                 </div>
               ))}
@@ -219,7 +219,7 @@ export function PerformanceReport({ owner, family }) {
           </div>
           {byLot && (
             <p className="faint">
-              Each purchase is listed separately — for a SIP, every instalment has its own
+              Each purchase is listed separately. For a SIP, every instalment has its own
               holding period and return.
             </p>
           )}
@@ -243,7 +243,7 @@ export function PerformanceReport({ owner, family }) {
         <div className="stat">
           <div className="stat-label">Return ({basisLabel.toLowerCase()})</div>
           <div className={`stat-value num tone-${toneOf(gain)}`}>
-            {groupReturn === null ? '—' : percent(groupReturn)}
+            {groupReturn === null ? '-' : percent(groupReturn)}
           </div>
         </div>
       </div>
@@ -251,7 +251,7 @@ export function PerformanceReport({ owner, family }) {
       {partialMatches > 0 && !byLot && (
         <Alert tone="info">
           {partialMatches} {partialMatches === 1 ? 'holding was' : 'holdings were'} bought more
-          than once and span several periods. The figures below cover the whole holding — switch
+          than once and span several periods. The figures below cover the whole holding. Switch
           to <strong>Each purchase</strong> to see only the parts held for this long.
         </Alert>
       )}
@@ -327,12 +327,12 @@ export function PerformanceReport({ owner, family }) {
                         {currency(row.total_gain)}
                       </td>
                       <td className={`align-right num tone-${tone}`} style={{ fontWeight: 600 }}>
-                        {rateOf(row, basis) === null ? '—' : percent(rateOf(row, basis))}
+                        {rateOf(row, basis) === null ? '-' : percent(rateOf(row, basis))}
                       </td>
                       <td className="align-right num muted">
                         {basis === 'simple'
                           ? row.returns?.xirr === null
-                            ? '—'
+                            ? '-'
                             : percent(row.returns?.xirr)
                           : percent(row.returns?.simple)}
                       </td>
@@ -391,7 +391,7 @@ function PerformanceCard({ row, byLot, basis }) {
         </div>
         <div style={{ textAlign: 'right', flex: '0 0 auto' }}>
           <div className={`num tone-${tone}`} style={{ fontWeight: 640, fontSize: 17 }}>
-            {rateOf(row, basis) === null ? '—' : percent(rateOf(row, basis))}
+            {rateOf(row, basis) === null ? '-' : percent(rateOf(row, basis))}
           </div>
           {basis === 'simple' ? (
             row.returns?.xirr !== null && (
