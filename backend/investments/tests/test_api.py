@@ -326,6 +326,32 @@ class InvestmentLifecycleTests(BaseAPITestCase):
         self.assertEqual(computed["realized_gain"], "1580.00")  # 5600 - (4 x 1005)
         self.assertEqual(computed["invested"], "6030.00")
 
+    def test_sales_lists_partial_sales_of_a_held_position(self):
+        held = self.create_investment(self.alice)
+        self.create_investment(self.alice)  # never sold: not in the list
+        sell = lambda when, qty: self.client.post(
+            reverse("investment-sell", args=[held["id"]]),
+            {"txn_date": when, "quantity": qty, "price_per_unit": "1400"},
+            format="json",
+        )
+        sell("2025-02-01", "4")
+        sell("2025-03-01", "2")
+
+        body = self.client.get(reverse("investment-sales")).json()
+        self.assertEqual([row["txn_date"] for row in body["results"]], ["2025-03-01", "2025-02-01"])
+        self.assertEqual(body["results"][1]["realized_gain"], "1580.00")  # 5600 - (4 x 1005)
+        self.assertEqual(body["results"][1]["holding_status"], Status.ACTIVE)
+        self.assertEqual(body["totals"]["count"], 2)
+        self.assertEqual(body["totals"]["proceeds"], "8400.00")
+
+        # sale dates filter, not the holding's opening date
+        dated = self.client.get(reverse("investment-sales"), {"date_from": "2025-02-15"}).json()
+        self.assertEqual(dated["count"], 1)
+
+        # another user's sales stay invisible
+        self.login(self.bob)
+        self.assertEqual(self.client.get(reverse("investment-sales")).json()["count"], 0)
+
     def test_cannot_sell_more_than_held(self):
         data = self.create_investment(self.alice)
         response = self.client.post(
@@ -643,6 +669,17 @@ class InvestmentListTotalsTests(BaseAPITestCase):
             Decimal(body["totals"]["value_shown"]),
             sum(Decimal(row["metrics"]["current_value"]) for row in rows),
         )
+        totals = body["totals"]
+        # the gain tile is value - invested as shown; the part-sale profit is apart
+        self.assertEqual(
+            Decimal(totals["gain_shown"]),
+            Decimal(totals["value_shown"]) - Decimal(totals["invested_shown"]),
+        )
+        self.assertEqual(
+            totals["booked_on_held"],
+            self.client.get(reverse("investment-sales")).json()["totals"]["realized_gain"],
+        )
+        self.assertNotEqual(totals["booked_on_held"], "0.00")
 
     def test_page_size_is_capped(self):
         self.login(self.alice)

@@ -33,6 +33,30 @@ describe('InvestmentRow', () => {
     expect(screen.getByText(/19\.40%/)).toBeInTheDocument();
   });
 
+  it('after a part-sale, shows the gain on what is held and the booked profit apart', () => {
+    render(
+      <InvestmentRow
+        investment={investment(
+          {},
+          {
+            invested: '23888.50',
+            current_value: '75605.60',
+            unrealized_gain: '51717.10',
+            unrealized_return_pct: '216.49',
+            booked_gain: '218825.40',
+            total_gain: '270542.50',
+            return_pct: '441.03',
+          },
+        )}
+        onOpen={() => {}}
+      />,
+    );
+    expect(screen.getByText(/51,717/)).toBeInTheDocument();
+    expect(screen.getByText(/216\.49%/)).toBeInTheDocument();
+    expect(screen.getByText(/2,18,825.*booked/)).toBeInTheDocument();
+    expect(screen.queryByText(/441\.03%/)).not.toBeInTheDocument();
+  });
+
   it('labels a loss in words as well as colour', () => {
     render(
       <InvestmentRow

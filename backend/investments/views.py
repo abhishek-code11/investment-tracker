@@ -117,6 +117,17 @@ def _list_totals(pairs):
     totals["value_shown"] = metrics.money(
         sum(s["current_value"] if inv.status == Status.ACTIVE else s["total_proceeds"] for inv, s in pairs)
     )
+    # The gain and return *of those two columns*, so the tiles add up: for a
+    # held position that is the gain on what is still held. `total_gain` also
+    # counts profit already booked by part-selling a position that is still
+    # held, against a cost that includes the units sold - true, but it does not
+    # reconcile with "invested" and "value" as shown. That booked part is
+    # reported on its own instead, and listed per sale under "Closed".
+    totals["gain_shown"] = metrics.money(totals["value_shown"] - totals["invested_shown"])
+    totals["return_pct_shown"] = metrics._pct(totals["gain_shown"], totals["invested_shown"])
+    totals["booked_on_held"] = metrics.money(
+        sum(s["booked_gain"] for inv, s in pairs if inv.status == Status.ACTIVE)
+    )
     return totals
 
 
@@ -185,6 +196,9 @@ class InvestmentViewSet(viewsets.ModelViewSet):
                 | Q(fixed_deposit_detail__institution__icontains=search)
             )
 
+        if self.action == "sales":  # the dates there are sale dates, see `sales`
+            return queryset
+
         date_from = date_param(params, "date_from")
         if date_from:
             queryset = queryset.filter(opened_on__gte=date_from)
@@ -235,6 +249,69 @@ class InvestmentViewSet(viewsets.ModelViewSet):
             )
         investment.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=False, methods=["get"])
+    def sales(self, request):
+        """Every sale in scope, newest first - one row per trade.
+
+        A partial sale leaves its holding ACTIVE, so a list of closed *holdings*
+        never shows it. This lists the trades instead, from still-held and
+        exited positions alike. Scope, category and search are the holding
+        list's own (`get_queryset`); `date_from`/`date_to` are sale dates here.
+        """
+        sales = (
+            Transaction.objects.filter(
+                investment__in=self.get_queryset().values("pk"), kind=TransactionKind.SELL
+            )
+            .select_related("investment__owner")
+            .order_by("-txn_date", "-id")
+        )
+        date_from = date_param(request.query_params, "date_from")
+        if date_from:
+            sales = sales.filter(txn_date__gte=date_from)
+        date_to = date_param(request.query_params, "date_to")
+        if date_to:
+            sales = sales.filter(txn_date__lte=date_to)
+
+        def totals(rows):
+            proceeds = sum((row["proceeds"] for row in rows), Decimal("0"))
+            cost = sum((row["cost_basis"] or Decimal("0") for row in rows), Decimal("0"))
+            gain = sum((row["realized_gain"] or Decimal("0") for row in rows), Decimal("0"))
+            return {
+                "count": len(rows),
+                "proceeds": metrics.money(proceeds),
+                "cost_basis": metrics.money(cost),
+                "realized_gain": metrics.money(gain),
+                "return_pct": metrics._pct(gain, cost),
+            }
+
+        def row(sale):
+            holding = sale.investment
+            return {
+                "id": sale.id,
+                "investment_id": holding.id,
+                "name": holding.name,
+                "category": holding.category,
+                "owner_name": holding.owner.display_name,
+                "holding_status": holding.status,
+                "txn_date": sale.txn_date,
+                "quantity": sale.quantity,
+                "price_per_unit": sale.price_per_unit,
+                "proceeds": sale.amount,
+                "cost_basis": sale.cost_basis,
+                "realized_gain": sale.realized_gain,
+                "return_pct": metrics._pct(sale.realized_gain, sale.cost_basis)
+                if sale.cost_basis is not None and sale.realized_gain is not None
+                else None,
+            }
+
+        page = [row(sale) for sale in self.paginate_queryset(sales)]
+        response = self.get_paginated_response(page)
+        # ponytail: totals replay every matching sale in Python; an aggregate
+        # query if a family's sale count ever makes this slow.
+        response.data["totals"] = totals([row(sale) for sale in sales])
+        response.data["page_totals"] = totals(page)
+        return response
 
     @action(detail=False, methods=["post"], url_path="delete")
     @db_transaction.atomic

@@ -681,6 +681,9 @@ def summarise(investment, as_of=None, with_returns=True):
         "unrealized_gain": unrealized_gain,
         "realized_gain": realized_gain,
         "income_received": money(income_received),
+        # Profit already in hand - sales plus income. What the list shows as
+        # "booked" beside the gain on what is still held.
+        "booked_gain": money(realized_gain + income_received),
         "total_gain": total_gain,
         "total_proceeds": money(ledger["total_proceeds"]),
         "total_charges": money(ledger["total_charges"]),

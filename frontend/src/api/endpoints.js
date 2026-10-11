@@ -10,6 +10,8 @@ export const auth = {
 
 export const investments = {
   list: (params, options) => api.get('/investments/', { ...options, params }),
+  // One row per sale - what the "Closed" view lists.
+  sales: (params, options) => api.get('/investments/sales/', { ...options, params }),
   get: (id, options) => api.get(`/investments/${id}/`, options),
   create: (payload) => api.post('/investments/', payload),
   update: (id, payload) => api.patch(`/investments/${id}/`, payload),
