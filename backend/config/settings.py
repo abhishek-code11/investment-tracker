@@ -188,6 +188,11 @@ if "test" in sys.argv:
         scope: None for scope in REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"]
     }
 
+# The Refresh button refreshes the NSE/BSE security master in the background
+# when it is more than a day old (investments.securities). Off for tests, which
+# must never reach the exchanges.
+SECURITIES_AUTO_REFRESH = env_bool("SECURITIES_AUTO_REFRESH", True) and "test" not in sys.argv
+
 # --- Price feeds ---
 # Python 3.13 verifies certificates against RFC 5280 strictly, and a corporate
 # proxy that re-signs TLS usually omits the Authority Key Identifier it wants -

@@ -170,7 +170,7 @@ def _maturing(pairs, as_of, show_owner):
             f"{detail.maturity_date:%d %b %Y}{_owner_suffix(investment, show_owner)}.",
             investment=investment,
             on=detail.maturity_date,
-            figures=[_figure("Value at maturity", summary["current_value"])],
+            figures=[_figure("Value at maturity", summary["fixed_deposit"]["maturity_amount"])],
         )
 
 

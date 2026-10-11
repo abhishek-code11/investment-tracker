@@ -48,6 +48,18 @@ export function RefreshPricesButton({ params, onRefreshed }) {
               due.
             </Alert>
           )}
+          {report.tickers_updated > 0 && (
+            <Alert tone="info">
+              Moved {report.tickers_updated}{' '}
+              {report.tickers_updated === 1 ? 'holding' : 'holdings'} to their company's new ticker.
+            </Alert>
+          )}
+          {report.stock_list_refreshing && (
+            <Alert tone="info">
+              Updating the NSE and BSE stock list in the background. New listings and renames show
+              up within a minute.
+            </Alert>
+          )}
           {(report.sip_problems || []).length > 0 && (
             <Alert tone="warning">
               {report.sip_problems.map((row) => `${row.name}: ${row.reason}`).join('; ')}

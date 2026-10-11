@@ -4,7 +4,8 @@ import { investments as investmentsApi } from '../../api/endpoints';
 import { useDebounced, useResource } from '../../hooks/useResource';
 import { useAuth } from '../auth/AuthContext';
 import { FamilyFilter, OwnerFilter } from '../users/OwnerFilter';
-import { Button, Skeleton, StatePanel } from '../../components/Ui';
+import { Button, Skeleton, Stat, StatePanel } from '../../components/Ui';
+import { currency, percent, signedCurrency, toneOf } from '../../utils/format';
 import { PlusIcon, SearchIcon } from '../../components/Icons';
 import { InvestmentRow, InvestmentTableRow } from './InvestmentRow';
 import { RefreshPricesButton } from './RefreshPricesButton';
@@ -21,6 +22,14 @@ const STATUS_FILTERS = [
   { value: 'OPEN', label: 'Active' },
   { value: 'CLOSED', label: 'Closed' },
   { value: '', label: 'All' },
+];
+
+// 'All' is the server's cap (InvestmentPagination.max_page_size).
+const PAGE_SIZES = [
+  { value: 25, label: '25' },
+  { value: 50, label: '50' },
+  { value: 100, label: '100' },
+  { value: 1000, label: 'All' },
 ];
 
 const SORTS = [
@@ -53,6 +62,7 @@ export function InvestmentsPage() {
   const [dateTo, setDateTo] = useState('');
   const [showDates, setShowDates] = useState(false);
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
 
   const debouncedSearch = useDebounced(search);
 
@@ -69,14 +79,19 @@ export function InvestmentsPage() {
           date_from: dateFrom,
           date_to: dateTo,
           page,
+          page_size: pageSize,
         },
         options,
       ),
-    [category, statusFilter, ordering, owner, debouncedSearch, dateFrom, dateTo, page],
+    [category, statusFilter, ordering, owner, family, debouncedSearch, dateFrom, dateTo, page, pageSize],
   );
 
   const { data, status, error, reload } = useResource(load);
   const results = data?.results || [];
+  const totals = data?.totals;
+  const pageTotals = data?.page_totals;
+  const valueLabel = statusFilter === 'OPEN' ? 'Current value' : 'Value / proceeds';
+  const pages = data ? Math.max(1, Math.ceil(data.count / pageSize)) : 1;
   const hasPriceableHoldings = results.some(
     (row) => row.status === 'ACTIVE' && row.metrics.price_source_available,
   );
@@ -91,6 +106,22 @@ export function InvestmentsPage() {
         <span className="faint">
           {data ? `${data.count} ${data.count === 1 ? 'investment' : 'investments'}` : ' '}
         </span>
+        <label className="row faint" style={{ gap: 6, marginLeft: 'auto', marginRight: 10 }}>
+          Show
+          <select
+            className="control"
+            style={{ width: 'auto', minHeight: 32, padding: '2px 28px 2px 10px' }}
+            aria-label="Investments per page"
+            value={pageSize}
+            onChange={(event) => resetPage(setPageSize)(Number(event.target.value))}
+          >
+            {PAGE_SIZES.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <Button size="sm" onClick={() => navigate('/investments/new')}>
           <PlusIcon style={{ width: 16, height: 16 }} />
           Add
@@ -241,6 +272,43 @@ export function InvestmentsPage() {
 
       {results.length > 0 && (
         <>
+          {/* The rows on screen, so the figures follow the page size; and when
+              the filters match more than fit, the whole selection beneath. */}
+          {pageTotals && (
+            <div className="stack-sm">
+              <span className="faint">
+                {pageTotals.count < data.count
+                  ? `Showing ${pageTotals.count} of ${data.count}`
+                  : `All ${data.count}`}{' '}
+                {data.count === 1 ? 'investment' : 'investments'}
+              </span>
+              <div className="stat-grid stat-grid-4" aria-label="Totals for the investments shown">
+                <Stat label="Invested" value={currency(pageTotals.invested_shown)} />
+                <Stat label={valueLabel} value={currency(pageTotals.value_shown)} />
+                <Stat
+                  label={Number(pageTotals.total_gain) < 0 ? 'Loss' : 'Gain'}
+                  value={signedCurrency(pageTotals.total_gain)}
+                  tone={toneOf(pageTotals.total_gain)}
+                />
+                <Stat
+                  label="Return"
+                  value={percent(pageTotals.return_pct)}
+                  tone={toneOf(pageTotals.total_gain)}
+                />
+              </div>
+              {pageTotals.count < data.count && (
+                <span className="faint">
+                  All {data.count} matching the filters: {currency(totals.invested_shown)} invested ·{' '}
+                  {valueLabel.toLowerCase()} {currency(totals.value_shown)} ·{' '}
+                  {Number(totals.total_gain) < 0 ? 'loss' : 'gain'}{' '}
+                  <span className={`num tone-${toneOf(totals.total_gain)}`}>
+                    {signedCurrency(totals.total_gain)} ({percent(totals.return_pct)})
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Phones: cards. Wide screens: a table, where it earns its density. */}
           <div className="rows rows-mobile">
             {results.map((investment) => (
@@ -289,7 +357,9 @@ export function InvestmentsPage() {
               >
                 Previous
               </Button>
-              <span className="faint">Page {page}</span>
+              <span className="faint">
+                Page {page} of {pages}
+              </span>
               <Button
                 variant="secondary"
                 size="sm"

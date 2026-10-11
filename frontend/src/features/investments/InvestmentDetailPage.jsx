@@ -337,6 +337,10 @@ export function InvestmentDetailPage() {
                       : optionLabel(investment.category, key, value, investment.detail)}
                 </Row>
               ))}
+            {investment.listed_name &&
+              investment.listed_name.toLowerCase() !== investment.name.toLowerCase() && (
+                <Row label="Now listed as">{investment.listed_name}</Row>
+              )}
             <Row label="Investment date">{formatDate(investment.opened_on)}</Row>
             {investment.closed_on && <Row label="Closed on">{formatDate(investment.closed_on)}</Row>}
           </dl>

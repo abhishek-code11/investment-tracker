@@ -7,6 +7,7 @@ import { FamilyFilter, OwnerFilter } from '../users/OwnerFilter';
 import { BarList, CATEGORY_COLORS, Donut, TrendChart } from '../../components/Charts';
 import { Button, Card, Delta, Skeleton, StatePanel, Stat } from '../../components/Ui';
 import { PlusIcon } from '../../components/Icons';
+import { IpoGmpCard } from './IpoGmpCard';
 import { CATEGORY_LABELS, currency, currencyCompact, formatDate, percent, toneOf } from '../../utils/format';
 
 // How far back the value chart looks. "All" is ten years, which the server
@@ -170,6 +171,8 @@ export function DashboardPage() {
               }))}
             />
           </Card>
+
+          <IpoGmpCard />
 
           {held.length > 0 && (
             <Card>

@@ -78,6 +78,10 @@ export const notifications = {
   mark: (payload) => api.post('/notifications/', payload),
 };
 
+export const ipos = {
+  gmp: (params, options) => api.get('/ipos/gmp/', { ...options, params }),
+};
+
 export const dashboard = {
   load: (params, options) => api.get('/dashboard/', { ...options, params }),
 };
@@ -88,6 +92,7 @@ export const reports = {
   history: (params, options) => api.get('/reports/history/', { ...options, params }),
   churn: (params, options) => api.get('/reports/churn/', { ...options, params }),
   performance: (params, options) => api.get('/reports/performance/', { ...options, params }),
+  maturities: (params, options) => api.get('/reports/maturities/', { ...options, params }),
 };
 
 export const families = {

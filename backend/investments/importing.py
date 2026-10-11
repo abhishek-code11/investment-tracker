@@ -349,10 +349,14 @@ def _fill_missing_isins(trades):
     if not missing:
         return
 
-    codes = {symbol for symbol in missing if symbol.isdigit()}
+    # Usually a number, but Upstox also writes NSE's own codes ("N1466" for an
+    # ETF, "204028" for an SME share) that no published list carries; those are
+    # recorded on the listing's `bse_code` by hand once identified, so every
+    # unrecognised symbol is tried as a code. A real BSE code is all digits and
+    # no ticker is, so a ticker can never be captured by this.
     by_code = {
         security.bse_code: security
-        for security in Security.objects.filter(bse_code__in=codes).exclude(isin="")
+        for security in Security.objects.filter(bse_code__in=missing).exclude(isin="")
     }
     known = {
         security.symbol.upper(): security.isin
@@ -362,7 +366,7 @@ def _fill_missing_isins(trades):
     for trade in trades:
         if trade.isin:
             continue
-        # A number is never a ticker, so the code wins where we can read it.
+        # A code is never a ticker, so the code wins where we can read it.
         security = by_code.get(trade.symbol)
         if security is not None:
             trade.isin = security.isin

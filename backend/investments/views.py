@@ -9,7 +9,8 @@ from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from django.http import Http404
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -18,7 +19,7 @@ from accounts.permissions import IsAdminRole
 from accounts.scoping import visible_users
 from config.params import date_param, int_param
 
-from . import brokers, churn, importing, ledger, metrics, notifications, prices, reports, sip
+from . import brokers, churn, importing, ipo, ledger, metrics, notifications, prices, reports, securities, sip
 from .models import (
     Category,
     Investment,
@@ -100,6 +101,37 @@ def _scope(request):
     return _owner_filter(request), _family_filter(request)
 
 
+def _list_totals(pairs):
+    """Portfolio figures for a set of rows, plus the sums of the list's columns.
+
+    The table shows, per row, the cost and value of what is still held for an
+    open position, and cost and proceeds for a closed one. `invested_shown` and
+    `value_shown` are the sums of those two columns, so they add up to what is
+    on screen.
+    """
+    totals = metrics.portfolio_totals([summary for _, summary in pairs])
+    totals["count"] = len(pairs)
+    totals["invested_shown"] = metrics.money(
+        sum(s["invested"] if inv.status == Status.ACTIVE else s["total_invested"] for inv, s in pairs)
+    )
+    totals["value_shown"] = metrics.money(
+        sum(s["current_value"] if inv.status == Status.ACTIVE else s["total_proceeds"] for inv, s in pairs)
+    )
+    return totals
+
+
+class InvestmentPagination(PageNumberPagination):
+    """25 a page unless the list asks for more with `?page_size=`.
+
+    ponytail: "All" on the list is the cap below; raise it, or stream, if a
+    family ever holds more than a thousand positions.
+    """
+
+    page_size = 25
+    page_size_query_param = "page_size"
+    max_page_size = 1000
+
+
 class InvestmentViewSet(viewsets.ModelViewSet):
     """Investments, scoped to what the caller is allowed to see.
 
@@ -108,6 +140,24 @@ class InvestmentViewSet(viewsets.ModelViewSet):
     """
 
     throttle_scope = "write"
+    pagination_class = InvestmentPagination
+
+    def list(self, request, *args, **kwargs):
+        """One page of rows, plus totals over *every* row the filters match.
+
+        The totals cover the whole filtered list, not just this page, so they
+        answer "what does this selection add up to" whatever the page size.
+        """
+        response = super().list(request, *args, **kwargs)
+        response.data["totals"] = _list_totals(
+            reports.summarise_all(self.filter_queryset(self.get_queryset()))
+        )
+        # The rows on this page alone, so the figures can match what is on
+        # screen whatever page size is chosen.
+        response.data["page_totals"] = _list_totals(
+            reports.summarise_all(self.paginator.page.object_list)
+        )
+        return response
 
     def get_queryset(self):
         queryset = reports.loaded(reports.visible_investments(self.request.user, *_scope(self.request)))
@@ -527,9 +577,16 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         queryset = self.get_queryset().filter(
             status=Status.ACTIVE, category__in=prices.SUPPORTED_CATEGORIES
         )
+        # A company that changed ticker is followed before Yahoo is asked, so
+        # the rename costs no failed refresh. Only the caller's own scope moves.
+        _, followed = securities.sync_holdings(list(queryset.values_list("id", flat=True)))
         report = prices.refresh_prices(list(queryset), request.user)
         report["sip_instalments_added"] = added
         report["sip_problems"] = sip_problems
+        report["tickers_updated"] = followed
+        # New listings and renames reach the master in the background; this
+        # refresh does not wait for them.
+        report["stock_list_refreshing"] = securities.refresh_list_if_stale()
 
         if not report["updated"] and not report["failed"]:
             report["detail"] = "There are no holdings that can be priced automatically yet."
@@ -606,6 +663,8 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         investment = self.get_object()
         if investment.status != Status.ACTIVE:
             raise ValidationError({"detail": "This investment is closed."})
+        if securities.sync_holdings([investment.pk])[1]:
+            investment = self.get_object()  # its ticker just moved; read it fresh
 
         report = prices.refresh_prices([investment], request.user)
         if report["failed"]:
@@ -841,6 +900,20 @@ class ChurnReportView(APIView):
         )
         pairs = reports.summarise_all(investments)
         return Response(churn.analyse(pairs))
+
+
+class MaturityReportView(APIView):
+    """Deposits maturing in the next `?months=` (all to come if absent), by month."""
+
+    def get(self, request):
+        months = int_param(request.query_params, "months")
+        if months is not None and not 1 <= months <= 120:
+            raise ValidationError({"months": "Must be between 1 and 120."})
+        investments = reports.visible_investments(request.user, *_scope(request)).filter(
+            category=Category.FIXED_DEPOSIT, status=Status.ACTIVE
+        )
+        pairs = reports.summarise_all(reports.loaded(investments))
+        return Response(reports.maturities(pairs, months=months))
 
 
 class HistoryReportView(APIView):
@@ -1127,3 +1200,25 @@ class ImportView(APIView):
             "unmatched_columns": list(detection.unmatched_headers),
             "choices": brokers.choices(),
         }
+
+
+class IpoGmpView(APIView):
+    """IPOs open for application today with GMP above `ipo.MIN_GMP_PCT`.
+
+    Public market data, not anybody's portfolio, so there is nothing to scope.
+    """
+
+    def get(self, request):
+        # `?date=` asks "what would have been open that day" - for checking the
+        # filter on a day nothing is open, against the table as it reads now.
+        today = date_param(request.query_params, "date") or date.today()
+        try:
+            ipos, rows = ipo.fetch(today)
+        except prices.PriceUnavailable as exc:
+            error = APIException(str(exc))
+            error.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            raise error from exc
+        return Response(
+            {"as_of": today, "min_gmp_pct": ipo.MIN_GMP_PCT, "source": ipo.GMP_URL,
+             "ipos": ipos, "rows": rows, "total": len(rows)}
+        )

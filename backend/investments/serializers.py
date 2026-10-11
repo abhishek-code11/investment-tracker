@@ -14,6 +14,7 @@ from .models import (
     InvestmentMode,
     MutualFundDetail,
     Security,
+    SecurityKind,
     Status,
     StockDetail,
     StockExchange,
@@ -469,9 +470,28 @@ class InvestmentDetailSerializer(InvestmentSerializer):
     transactions = serializers.SerializerMethodField()
     valuations = ValuationSerializer(many=True, read_only=True)
     sip = serializers.SerializerMethodField()
+    listed_name = serializers.SerializerMethodField()
 
     class Meta(InvestmentSerializer.Meta):
-        fields = InvestmentSerializer.Meta.fields + ["transactions", "valuations", "sip"]
+        fields = InvestmentSerializer.Meta.fields + ["transactions", "valuations", "sip", "listed_name"]
+
+    def get_listed_name(self, obj):
+        """The exchange's current name for this share, found by ISIN.
+
+        A company renames itself without asking; the holding keeps the name it
+        was given, and this is what it trades as today. Detail view only - one
+        query here would be one per row on the list.
+        """
+        isin = getattr(obj.detail, "isin", "") if obj.category in {Category.STOCK, Category.GOLD} else ""
+        if not isin:
+            return None
+        security = (
+            Security.objects.filter(isin=isin, is_active=True)
+            .exclude(kind=SecurityKind.MF_SCHEME)
+            .order_by("-exchange")  # NSE before BSE
+            .first()
+        )
+        return security.name if security else None
 
     def get_sip(self, obj):
         """The SIP schedule and what it says is outstanding, or None."""

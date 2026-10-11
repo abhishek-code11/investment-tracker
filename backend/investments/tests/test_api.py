@@ -487,7 +487,8 @@ class QueryEfficiencyTests(BaseAPITestCase):
         self.login(self.alice)
         for index in range(3):
             self.create_investment(self.alice, stock_payload(name=f"Stock {index}"))
-        with self.assertNumQueries(4) as baseline:  # count + page + 2 prefetches
+        # count + page + 2 prefetches, then the totals: every filtered row + 2 prefetches
+        with self.assertNumQueries(7) as baseline:
             self.client.get(reverse("investment-list"))
         baseline_count = len(baseline.captured_queries)
 
@@ -544,3 +545,106 @@ class EditImmutabilityTests(BaseAPITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json()["metrics"]["units_held"], "10.000000")
+
+
+class MaturityReportTests(BaseAPITestCase):
+    def deposit(self, user, name, matures, payout="CUMULATIVE"):
+        start = date.today() - timedelta(days=400)
+        detail = dict(
+            fd_payload()["detail"],
+            start_date=str(start),
+            maturity_date=str(matures),
+            payout_frequency=payout,
+        )
+        purchase = {"txn_date": str(start), "price_per_unit": "100000"}
+        return self.create_investment(
+            user, fd_payload(name=name, detail=detail, purchase=purchase)
+        )
+
+    def setUp(self):
+        today = date.today()
+        self.deposit(self.alice, "Due now", today)
+        self.deposit(self.alice, "Payout FD", today + timedelta(days=70), payout="QUARTERLY")
+        self.deposit(self.alice, "Far off", today + timedelta(days=800))
+        self.deposit(self.alice, "Lapsed", today - timedelta(days=5))
+        self.deposit(self.bob, "Bob's FD", today)
+        self.create_investment(self.alice)  # a stock never appears
+
+    def test_window_overdue_and_payout_amounts(self):
+        self.login(self.alice)
+        body = self.client.get(reverse("report-maturities"), {"months": 4}).json()
+
+        names = [d["name"] for m in body["by_month"] for d in m["deposits"]]
+        self.assertEqual(names, ["Due now", "Payout FD"])  # not far off, not bob's
+        self.assertEqual([d["name"] for d in body["overdue"]], ["Lapsed"])
+
+        rows = {d["name"]: d for m in body["by_month"] for d in m["deposits"]}
+        # Cumulative pays out the grown amount; a payout FD returns its principal.
+        self.assertGreater(Decimal(rows["Due now"]["amount_due"]), Decimal("100000"))
+        self.assertEqual(rows["Payout FD"]["amount_due"], "100000.00")
+        self.assertEqual(
+            Decimal(body["amount_due"]),
+            Decimal(rows["Due now"]["amount_due"]) + Decimal("100000"),
+        )
+
+        everything = self.client.get(reverse("report-maturities")).json()
+        self.assertEqual(everything["count"], 3)
+
+    def test_months_is_validated(self):
+        self.login(self.alice)
+        self.assertEqual(
+            self.client.get(reverse("report-maturities"), {"months": 0}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+
+class InvestmentListTotalsTests(BaseAPITestCase):
+    def setUp(self):
+        for index in range(3):
+            self.create_investment(self.alice, stock_payload(name=f"Stock {index}"))  # 10050 in, 12000 now
+        self.create_investment(self.alice, fd_payload())
+        self.create_investment(self.bob, stock_payload(name="TCS"))
+
+    def test_totals_cover_every_filtered_row_not_just_the_page(self):
+        self.login(self.alice)
+        body = self.client.get(
+            reverse("investment-list"), {"category": Category.STOCK, "page_size": 2}
+        ).json()
+        self.assertEqual(len(body["results"]), 2)
+        self.assertEqual(body["count"], 3)
+        self.assertEqual(body["totals"]["total_invested"], "30150.00")
+        self.assertEqual(body["totals"]["current_value"], "36000.00")
+        self.assertEqual(body["totals"]["total_gain"], "5850.00")
+        # What the Invested and value columns add up to across every page.
+        self.assertEqual(body["totals"]["invested_shown"], "30150.00")
+        self.assertEqual(body["totals"]["value_shown"], "36000.00")
+        # And for just the two rows on this page.
+        self.assertEqual(body["page_totals"]["count"], 2)
+        self.assertEqual(body["page_totals"]["invested_shown"], "20100.00")
+        self.assertEqual(body["page_totals"]["value_shown"], "24000.00")
+        self.assertEqual(body["page_totals"]["total_gain"], "3900.00")
+
+    def test_shown_totals_match_the_columns_after_a_partial_sale(self):
+        self.login(self.alice)
+        stock = self.client.get(reverse("investment-list"), {"category": Category.STOCK}).json()["results"][0]
+        sold = self.client.post(
+            reverse("investment-sell", args=[stock["id"]]),
+            {"txn_date": "2024-06-01", "quantity": "4", "price_per_unit": "1100"},
+            format="json",
+        )
+        self.assertEqual(sold.status_code, status.HTTP_200_OK, sold.json())
+        body =self.client.get(reverse("investment-list"), {"category": Category.STOCK, "status": "OPEN"}).json()
+        rows = body["results"]
+        self.assertEqual(
+            Decimal(body["totals"]["invested_shown"]),
+            sum(Decimal(row["metrics"]["invested"]) for row in rows),
+        )
+        self.assertEqual(
+            Decimal(body["totals"]["value_shown"]),
+            sum(Decimal(row["metrics"]["current_value"]) for row in rows),
+        )
+
+    def test_page_size_is_capped(self):
+        self.login(self.alice)
+        body = self.client.get(reverse("investment-list"), {"page_size": 100000}).json()
+        self.assertEqual(len(body["results"]), 4)  # alice's four, never bob's

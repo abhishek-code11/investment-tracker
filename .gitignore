@@ -26,3 +26,6 @@ Thumbs.db
 *.xlsx
 *.csv
 !backend/**/fixtures/*.csv
+
+# Runtime state (the security master refresh stamp)
+backend/var/

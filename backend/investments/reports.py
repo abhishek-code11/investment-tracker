@@ -11,7 +11,15 @@ from decimal import Decimal
 from django.db.models import Prefetch
 
 from . import metrics
-from .models import Category, Investment, Status, Transaction, TransactionKind, Valuation
+from .models import (
+    Category,
+    Investment,
+    PayoutFrequency,
+    Status,
+    Transaction,
+    TransactionKind,
+    Valuation,
+)
 
 ZERO = Decimal("0")
 _ONE_DAY = timedelta(days=1)
@@ -436,4 +444,77 @@ def performance(pairs, as_of=None):
         ],
         "holdings": sorted(holdings, key=lambda row: row["current_value"], reverse=True),
         "lots": sorted(lot_rows, key=lambda row: row["current_value"], reverse=True),
+    }
+
+
+def _add_months(day, months):
+    """First of the month `months` after `day`'s month."""
+    index = day.month - 1 + months
+    return date(day.year + index // 12, index % 12 + 1, 1)
+
+
+def maturities(pairs, months=None, as_of=None):
+    """Active deposits by the month they pay out, so the money can be planned for.
+
+    `months` is the window: 1 is this calendar month, 3 is this month and the
+    next two, None is everything still to come. A deposit already past its
+    maturity date but still marked active is reported apart as `overdue` - that
+    money has arrived and is the most urgent to place.
+    """
+    as_of = as_of or date.today()
+    until = _add_months(as_of, months) if months else None
+    overdue, upcoming = [], []
+
+    for investment, summary in pairs:
+        fd = summary.get("fixed_deposit")
+        if investment.status != Status.ACTIVE or fd is None:
+            continue
+        detail = investment.fixed_deposit_detail
+        cumulative = detail.payout_frequency == PayoutFrequency.CUMULATIVE
+        row = {
+            "id": investment.id,
+            "name": investment.name,
+            "owner_name": investment.owner.display_name or investment.owner.username,
+            "institution": detail.institution,
+            "interest_rate": detail.interest_rate,
+            "payout_frequency": detail.get_payout_frequency_display(),
+            "start_date": detail.start_date,
+            "maturity_date": detail.maturity_date,
+            "days_to_maturity": fd["days_to_maturity"],
+            "principal": fd["principal"],
+            "maturity_amount": fd["maturity_amount"],
+            # A payout deposit has handed its interest over along the way; what
+            # lands at maturity is the principal. A cumulative one pays it all now.
+            "amount_due": fd["maturity_amount"] if cumulative else fd["principal"],
+        }
+        if detail.maturity_date < as_of:
+            overdue.append(row)
+        elif until is None or detail.maturity_date < until:
+            upcoming.append(row)
+
+    by_month = defaultdict(list)
+    for row in sorted(upcoming, key=lambda row: (row["maturity_date"], row["name"])):
+        by_month[row["maturity_date"].strftime("%Y-%m")].append(row)
+
+    def total(rows, field):
+        return metrics.money(sum((row[field] for row in rows), ZERO))
+
+    return {
+        "as_of": as_of,
+        "months": months,
+        "count": len(upcoming),
+        "principal": total(upcoming, "principal"),
+        "amount_due": total(upcoming, "amount_due"),
+        "overdue": sorted(overdue, key=lambda row: row["maturity_date"]),
+        "overdue_amount_due": total(overdue, "amount_due"),
+        "by_month": [
+            {
+                "month": month,
+                "count": len(rows),
+                "principal": total(rows, "principal"),
+                "amount_due": total(rows, "amount_due"),
+                "deposits": rows,
+            }
+            for month, rows in by_month.items()
+        ],
     }

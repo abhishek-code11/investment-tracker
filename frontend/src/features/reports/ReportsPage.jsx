@@ -6,6 +6,7 @@ import { useAuth } from '../auth/AuthContext';
 import { FamilyFilter, OwnerFilter } from '../users/OwnerFilter';
 import { ChurnReport } from './ChurnReport';
 import { PerformanceReport } from './PerformanceReport';
+import { MaturityReport } from './MaturityReport';
 import { BarList, CATEGORY_COLORS, Donut, SERIES_COLORS } from '../../components/Charts';
 import { Badge, Card, Delta, Skeleton, StatePanel } from '../../components/Ui';
 import {
@@ -34,6 +35,7 @@ export function ReportsPage() {
     { key: 'categories', label: 'Categories' },
     { key: 'performance', label: 'Performance' },
     { key: 'churn', label: 'Churn' },
+    { key: 'maturities', label: 'FD maturities' },
     ...(isAdmin ? [{ key: 'users', label: 'Family' }] : []),
     { key: 'history', label: 'History' },
   ];
@@ -66,6 +68,7 @@ export function ReportsPage() {
       {tab === 'categories' && <CategoryReport owner={owner} family={family} />}
       {tab === 'performance' && <PerformanceReport owner={owner} family={family} />}
       {tab === 'churn' && <ChurnReport owner={owner} family={family} />}
+      {tab === 'maturities' && <MaturityReport owner={owner} family={family} />}
       {tab === 'users' && isAdmin && <UserReport family={family} />}
       {tab === 'history' && <HistoryReport owner={owner} family={family} />}
     </div>
