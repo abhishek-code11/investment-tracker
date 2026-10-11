@@ -1,0 +1,18 @@
+[build]
+  base = "frontend"
+  command = "npm run build"
+  publish = "dist"
+
+# Same-origin proxy to the Render API: the SPA calls /api and reads the csrftoken cookie,
+# which only works when the browser never sees the backend's own domain.
+[[redirects]]
+  from = "/api/*"
+  to = "https://investment-tracker-api.onrender.com/api/:splat"
+  status = 200
+  force = true
+
+# BrowserRouter: every client route serves the app shell.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

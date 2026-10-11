@@ -1,0 +1,24 @@
+# Render Blueprint: the Django API. The frontend is on Netlify (netlify.toml), which
+# proxies /api here so the browser sees one origin and the session cookie just works.
+services:
+  - type: web
+    name: investment-tracker-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    # ponytail: migrate on boot because the free plan has no pre-deploy step or shell.
+    startCommand: python manage.py migrate --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.4
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DJANGO_DEBUG
+        value: "false"
+      - key: DATABASE_URL # Neon connection string
+        sync: false
+      - key: CSRF_TRUSTED_ORIGINS # the Netlify site URL, e.g. https://your-site.netlify.app
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false

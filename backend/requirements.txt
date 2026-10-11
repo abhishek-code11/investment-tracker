@@ -9,3 +9,5 @@ python-dotenv==1.1.1
 # Broker imports: reading .xlsx tradebooks. A hand-rolled reader would be zip +
 # XML + date serials, which is not a few lines.
 openpyxl==3.1.5
+# Production WSGI server (Render).
+gunicorn==23.0.0
