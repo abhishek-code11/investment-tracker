@@ -4,10 +4,12 @@ import { investments as investmentsApi } from '../../api/endpoints';
 import { useDebounced, useResource } from '../../hooks/useResource';
 import { useAuth } from '../auth/AuthContext';
 import { FamilyFilter, OwnerFilter } from '../users/OwnerFilter';
-import { Button, Skeleton, StatePanel } from '../../components/Ui';
+import { Button, Delta, Skeleton, Stat, StatePanel } from '../../components/Ui';
+import { currency, percent, signedCurrency, toneOf } from '../../utils/format';
 import { PlusIcon, SearchIcon } from '../../components/Icons';
 import { InvestmentRow, InvestmentTableRow } from './InvestmentRow';
 import { RefreshPricesButton } from './RefreshPricesButton';
+import { SalesList } from './SalesList';
 
 const CATEGORY_FILTERS = [
   { value: '', label: 'All' },
@@ -21,6 +23,14 @@ const STATUS_FILTERS = [
   { value: 'OPEN', label: 'Active' },
   { value: 'CLOSED', label: 'Closed' },
   { value: '', label: 'All' },
+];
+
+// 'All' is the server's cap (InvestmentPagination.max_page_size).
+const PAGE_SIZES = [
+  { value: 25, label: '25' },
+  { value: 50, label: '50' },
+  { value: 100, label: '100' },
+  { value: 1000, label: 'All' },
 ];
 
 const SORTS = [
@@ -53,15 +63,20 @@ export function InvestmentsPage() {
   const [dateTo, setDateTo] = useState('');
   const [showDates, setShowDates] = useState(false);
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
 
   const debouncedSearch = useDebounced(search);
 
+  // "Closed" lists sales, not holdings: a partial sale leaves its holding
+  // active, so a list of exited holdings would never show it.
+  const showSales = statusFilter === 'CLOSED';
+
   const load = useCallback(
     (options) =>
-      investmentsApi.list(
+      (showSales ? investmentsApi.sales : investmentsApi.list)(
         {
           category,
-          status: statusFilter,
+          status: showSales ? '' : statusFilter,
           ordering,
           owner,
           family,
@@ -69,14 +84,21 @@ export function InvestmentsPage() {
           date_from: dateFrom,
           date_to: dateTo,
           page,
+          page_size: pageSize,
         },
         options,
       ),
-    [category, statusFilter, ordering, owner, debouncedSearch, dateFrom, dateTo, page],
+    [showSales, category, statusFilter, ordering, owner, family, debouncedSearch, dateFrom, dateTo, page, pageSize],
   );
 
   const { data, status, error, reload } = useResource(load);
-  const results = data?.results || [];
+  // A response from the other view, still on screen while the new one loads.
+  const isSales = Boolean(data?.totals && 'proceeds' in data.totals);
+  const results = isSales === showSales ? data?.results || [] : [];
+  const totals = data?.totals;
+  const pageTotals = data?.page_totals;
+  const valueLabel = statusFilter === 'OPEN' ? 'Current value' : 'Value / proceeds';
+  const pages = data ? Math.max(1, Math.ceil(data.count / pageSize)) : 1;
   const hasPriceableHoldings = results.some(
     (row) => row.status === 'ACTIVE' && row.metrics.price_source_available,
   );
@@ -89,8 +111,26 @@ export function InvestmentsPage() {
     <div className="stack" style={{ paddingTop: 16 }}>
       <div className="row-between">
         <span className="faint">
-          {data ? `${data.count} ${data.count === 1 ? 'investment' : 'investments'}` : ' '}
+          {data && isSales === showSales
+            ? `${data.count} ${showSales ? (data.count === 1 ? 'sale' : 'sales') : data.count === 1 ? 'investment' : 'investments'}`
+            : ' '}
         </span>
+        <label className="row faint" style={{ gap: 6, marginLeft: 'auto', marginRight: 10 }}>
+          Show
+          <select
+            className="control"
+            style={{ width: 'auto', minHeight: 32, padding: '2px 28px 2px 10px' }}
+            aria-label="Investments per page"
+            value={pageSize}
+            onChange={(event) => resetPage(setPageSize)(Number(event.target.value))}
+          >
+            {PAGE_SIZES.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <Button size="sm" onClick={() => navigate('/investments/new')}>
           <PlusIcon style={{ width: 16, height: 16 }} />
           Add
@@ -106,7 +146,7 @@ export function InvestmentsPage() {
       )}
       {results.length > 0 && (
         <span className="faint">
-          Prices you keep by hand live on <Link to="/market-rates">Market rates</Link> — one rate
+          Prices you keep by hand live on <Link to="/market-rates">Market rates</Link>: one rate
           per market, applied across every holding on it.
         </span>
       )}
@@ -164,7 +204,7 @@ export function InvestmentsPage() {
         {showDates && (
           <div className="grid-2">
             <label className="field">
-              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>Invested from</span>
+              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>{showSales ? 'Sold from' : 'Invested from'}</span>
               <input
                 className="control"
                 type="date"
@@ -173,7 +213,7 @@ export function InvestmentsPage() {
               />
             </label>
             <label className="field">
-              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>Invested to</span>
+              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>{showSales ? 'Sold to' : 'Invested to'}</span>
               <input
                 className="control"
                 type="date"
@@ -219,7 +259,14 @@ export function InvestmentsPage() {
         />
       )}
 
-      {status === 'success' && results.length === 0 && (
+      {status === 'success' && results.length === 0 && showSales && (
+        <StatePanel
+          title={debouncedSearch || category || dateFrom ? 'No matches' : 'Nothing sold yet'}
+          message="Every sale shows here, including part-sales of holdings you still own."
+        />
+      )}
+
+      {status === 'success' && results.length === 0 && !showSales && (
         <StatePanel
           title={debouncedSearch || category || dateFrom ? 'No matches' : 'No investments yet'}
           message={
@@ -239,8 +286,59 @@ export function InvestmentsPage() {
         />
       )}
 
-      {results.length > 0 && (
+      {results.length > 0 && showSales && (
+        <SalesList
+          data={data}
+          showOwner={isAdmin && !owner}
+          onOpen={(id) => navigate(`/investments/${id}`)}
+        />
+      )}
+
+      {results.length > 0 && !showSales && (
         <>
+          {/* The rows on screen, so the figures follow the page size; and when
+              the filters match more than fit, the whole selection beneath. */}
+          {pageTotals && (
+            <div className="stack-sm">
+              <span className="faint">
+                {pageTotals.count < data.count
+                  ? `Showing ${pageTotals.count} of ${data.count}`
+                  : `All ${data.count}`}{' '}
+                {data.count === 1 ? 'investment' : 'investments'}
+              </span>
+              <div className="stat-grid stat-grid-4" aria-label="Totals for the investments shown">
+                <Stat label="Invested" value={currency(pageTotals.invested_shown)} />
+                <Stat label={valueLabel} value={currency(pageTotals.value_shown)} />
+                <Stat
+                  label={Number(pageTotals.gain_shown) < 0 ? 'Loss' : 'Gain'}
+                  value={signedCurrency(pageTotals.gain_shown)}
+                  tone={toneOf(pageTotals.gain_shown)}
+                />
+                <Stat
+                  label="Return"
+                  value={percent(pageTotals.return_pct_shown)}
+                  tone={toneOf(pageTotals.gain_shown)}
+                />
+              </div>
+              {pageTotals.count < data.count && (
+                <span className="faint">
+                  All {data.count} matching the filters: {currency(totals.invested_shown)} invested ·{' '}
+                  {valueLabel.toLowerCase()} {currency(totals.value_shown)} ·{' '}
+                  {Number(totals.gain_shown) < 0 ? 'loss' : 'gain'}{' '}
+                  <span className={`num tone-${toneOf(totals.gain_shown)}`}>
+                    {signedCurrency(totals.gain_shown)} ({percent(totals.return_pct_shown)})
+                  </span>
+                </span>
+              )}
+              {Number(totals.booked_on_held) !== 0 && (
+                <span className="faint">
+                  Not in the gain above: <Delta amount={totals.booked_on_held} /> already booked by
+                  part-selling holdings still held. Each sale is listed under Closed.
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Phones: cards. Wide screens: a table, where it earns its density. */}
           <div className="rows rows-mobile">
             {results.map((investment) => (
@@ -278,29 +376,31 @@ export function InvestmentsPage() {
               </tbody>
             </table>
           </div>
-
-          {(data.next || data.previous) && (
-            <div className="row-between">
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!data.previous}
-                onClick={() => setPage((value) => Math.max(1, value - 1))}
-              >
-                Previous
-              </Button>
-              <span className="faint">Page {page}</span>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!data.next}
-                onClick={() => setPage((value) => value + 1)}
-              >
-                Next
-              </Button>
-            </div>
-          )}
         </>
+      )}
+
+      {results.length > 0 && (data.next || data.previous) && (
+        <div className="row-between">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!data.previous}
+            onClick={() => setPage((value) => Math.max(1, value - 1))}
+          >
+            Previous
+          </Button>
+          <span className="faint">
+            Page {page} of {pages}
+          </span>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!data.next}
+            onClick={() => setPage((value) => value + 1)}
+          >
+            Next
+          </Button>
+        </div>
       )}
     </div>
   );

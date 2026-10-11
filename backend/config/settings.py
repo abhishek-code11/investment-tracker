@@ -5,6 +5,7 @@ variables. Nothing secret is ever committed - see .env.example.
 """
 
 import os
+import sys
 from pathlib import Path
 
 import dj_database_url
@@ -50,6 +51,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "rest_framework",
+    "drf_spectacular",
     "corsheaders",
     "accounts",
     "investments",
@@ -162,7 +164,44 @@ REST_FRAMEWORK = {
     },
     "EXCEPTION_HANDLER": "config.exceptions.api_exception_handler",
     "COERCE_DECIMAL_TO_STRING": True,
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
+
+# Generated from the code at /api/schema/, browsable at /api/docs/ (sign in first:
+# the docs are behind the same session auth as the API they describe).
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Investment Tracker API",
+    "DESCRIPTION": (
+        "Session-cookie auth with CSRF (`X-CSRFToken`). Money is a decimal string. "
+        'Errors share one envelope: `{"detail": str, "errors": {field: [msg]}}`.'
+    ),
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAuthenticated"],
+}
+
+# A test run is not a network. The suite makes hundreds of writes in a few
+# seconds through one shared bucket, so whichever test ran after a thorough one
+# would fail on a 429 that says nothing about the code under test.
+if "test" in sys.argv:
+    REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {
+        scope: None for scope in REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"]
+    }
+
+# The Refresh button refreshes the NSE/BSE security master in the background
+# when it is more than a day old (investments.securities). Off for tests, which
+# must never reach the exchanges.
+SECURITIES_AUTO_REFRESH = env_bool("SECURITIES_AUTO_REFRESH", True) and "test" not in sys.argv
+
+# --- Price feeds ---
+# Python 3.13 verifies certificates against RFC 5280 strictly, and a corporate
+# proxy that re-signs TLS usually omits the Authority Key Identifier it wants -
+# so every quote fails with a verification error on an otherwise fine network.
+# Turning this on drops that conformance check and nothing else: the chain, the
+# hostname and the expiry are still verified. Leave it off unless price fetches
+# actually fail that way; the error message says so when they do.
+PRICE_TLS_RELAXED = env_bool("PRICE_TLS_RELAXED", False)
+
 
 # --- Cross origin: the React dev server must be able to send the session cookie ---
 CORS_ALLOWED_ORIGINS = env_list(

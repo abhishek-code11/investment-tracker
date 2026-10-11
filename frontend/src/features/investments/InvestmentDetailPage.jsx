@@ -4,7 +4,7 @@ import { investments as investmentsApi } from '../../api/endpoints';
 import { useResource, useSubmit } from '../../hooks/useResource';
 import { Alert, Badge, Button, Card, Delta, StatePanel } from '../../components/Ui';
 import { BackIcon, RefreshIcon } from '../../components/Icons';
-import { BuyModal, CloseModal, PriceModal, SellModal } from './ActionModals';
+import { BuyModal, CloseModal, DemergerModal, PriceModal, SellModal } from './ActionModals';
 import { DeleteTransactionModal, EditTransactionModal } from './TransactionModals';
 import { SipCard } from './SipCard';
 import { CATEGORY_SCHEMA, optionsOf } from './categorySchema';
@@ -281,7 +281,7 @@ export function InvestmentDetailPage() {
               <div className="stat" key={item.key}>
                 <div className="stat-label">{item.label}</div>
                 <div className={`stat-value num tone-${toneOf(m.returns[item.key])}`}>
-                  {m.returns[item.key] === null ? '—' : percent(m.returns[item.key])}
+                  {m.returns[item.key] === null ? '-' : percent(m.returns[item.key])}
                 </div>
                 <div className="faint">{item.hint}</div>
               </div>
@@ -314,7 +314,7 @@ export function InvestmentDetailPage() {
             </Row>
           </dl>
           <p className="faint" style={{ marginTop: 10 }}>
-            Calculated from the contracted rate — not a market price. Record the actual credit when the
+            Calculated from the contracted rate, not a market price. Record the actual credit when the
             deposit closes.
           </p>
         </Card>
@@ -337,6 +337,10 @@ export function InvestmentDetailPage() {
                       : optionLabel(investment.category, key, value, investment.detail)}
                 </Row>
               ))}
+            {investment.listed_name &&
+              investment.listed_name.toLowerCase() !== investment.name.toLowerCase() && (
+                <Row label="Now listed as">{investment.listed_name}</Row>
+              )}
             <Row label="Investment date">{formatDate(investment.opened_on)}</Row>
             {investment.closed_on && <Row label="Closed on">{formatDate(investment.closed_on)}</Row>}
           </dl>
@@ -373,32 +377,57 @@ export function InvestmentDetailPage() {
           <span className="faint">{investment.transactions.length} recorded</span>
         </div>
         <p className="faint" style={{ marginBottom: 6 }}>
-          Entered something wrongly? Correct or remove any row — the returns are recalculated.
+          Entered something wrongly? Correct or remove any row and the returns are recalculated.
         </p>
         <div>
           {[...investment.transactions].reverse().map((txn) => {
             const unsold = Number(txn.units_remaining ?? 0);
+            // A split moves no money. Showing it as a quantity at a price would
+            // read as a trade, which is exactly what it is not.
+            const isSplit = txn.kind === 'SPLIT';
+            const isDemerge = txn.kind === 'DEMERGE';
+            const isAdjustment = isSplit || isDemerge;
             return (
               <div className="timeline-item" key={txn.id}>
                 <span
                   className="timeline-marker"
                   style={{
-                    background: txn.kind === 'BUY' ? 'var(--accent-soft)' : 'var(--positive-soft)',
-                    color: txn.kind === 'BUY' ? 'var(--accent-text)' : 'var(--positive)',
+                    background: isAdjustment
+                      ? 'var(--surface-sunken)'
+                      : txn.kind === 'BUY'
+                        ? 'var(--accent-soft)'
+                        : 'var(--positive-soft)',
+                    color: isAdjustment
+                      ? 'var(--text-muted)'
+                      : txn.kind === 'BUY'
+                        ? 'var(--accent-text)'
+                        : 'var(--positive)',
                   }}
                   aria-hidden="true"
                 >
-                  {txn.kind === 'BUY' ? 'IN' : 'OUT'}
+                  {isSplit ? '1:N' : isDemerge ? '%' : txn.kind === 'BUY' ? 'IN' : 'OUT'}
                 </span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="row-between">
-                    <span style={{ fontWeight: 555 }}>{txn.kind_display}</span>
-                    <span className="num" style={{ fontWeight: 560 }}>{currency(txn.amount)}</span>
+                    <span style={{ fontWeight: 555 }}>
+                      {isSplit
+                        ? `Split 1:${Number(txn.ratio)}`
+                        : isDemerge
+                          ? 'Demerger'
+                          : txn.kind_display}
+                    </span>
+                    {!isAdjustment && (
+                      <span className="num" style={{ fontWeight: 560 }}>{currency(txn.amount)}</span>
+                    )}
                   </div>
                   <div className="faint">
-                    {formatDate(txn.txn_date)} · {formatQuantity(txn.quantity)} @{' '}
-                    {currency(txn.price_per_unit, { paise: true })}
-                    {Number(txn.charges) > 0 && ` · charges ${currency(txn.charges)}`}
+                    {formatDate(txn.txn_date)}
+                    {isSplit
+                      ? ` · every unit held became ${Number(txn.ratio)}, at a ${Number(txn.ratio)}th of the cost`
+                      : isDemerge
+                        ? ` · ${txn.notes || 'part of the cost moved to the company split off'}`
+                        : ` · ${formatQuantity(txn.quantity)} @ ${currency(txn.price_per_unit, { paise: true })}`}
+                    {!isAdjustment && Number(txn.charges) > 0 && ` · charges ${currency(txn.charges)}`}
                   </div>
                   {txn.kind === 'BUY' && (
                     <div className="faint">
@@ -496,6 +525,11 @@ export function InvestmentDetailPage() {
         <Button variant="secondary" size="sm" onClick={duplicate}>
           {isFd ? 'Another deposit like this' : 'Add another like this'}
         </Button>
+        {isActive && investment.category === 'STOCK' && (
+          <Button variant="secondary" size="sm" onClick={() => setDialog({ type: 'demerge' })}>
+            Record demerger
+          </Button>
+        )}
         {isActive && (
           <Button variant="secondary" size="sm" onClick={() => setDialog({ type: 'close' })}>
             Close without sale
@@ -543,6 +577,10 @@ export function InvestmentDetailPage() {
       {dialog?.type === 'price' && (
         <PriceModal investment={investment} open onClose={() => setDialog(null)}
           onDone={(updated, message) => applyUpdate(updated, message)} />
+      )}
+      {dialog?.type === 'demerge' && (
+        <DemergerModal investment={investment} open onClose={() => setDialog(null)}
+          onDone={(updated) => applyUpdate(updated, 'Demerger recorded. The cost has moved across.')} />
       )}
       {dialog?.type === 'close' && (
         <CloseModal investment={investment} open onClose={() => setDialog(null)}

@@ -47,7 +47,7 @@ export const signedCurrency = (value, options) => {
 };
 
 export const percent = (value) => {
-  if (value === null || value === undefined || value === '') return '—';
+  if (value === null || value === undefined || value === '') return '-';
   const amount = toNumber(value);
   return `${amount > 0 ? '+' : ''}${amount.toFixed(2)}%`;
 };
@@ -64,9 +64,9 @@ export const toneOf = (value) => {
 
 /** Dates arrive as ISO 'YYYY-MM-DD' and are rendered without timezone shifts. */
 export const formatDate = (value, { long = false } = {}) => {
-  if (!value) return '—';
+  if (!value) return '-';
   const [year, month, day] = String(value).slice(0, 10).split('-').map(Number);
-  if (!year) return '—';
+  if (!year) return '-';
   const date = new Date(year, month - 1, day);
   return date.toLocaleDateString('en-IN', {
     day: '2-digit',
@@ -76,7 +76,7 @@ export const formatDate = (value, { long = false } = {}) => {
 };
 
 export const formatMonth = (value) => {
-  if (!value) return '—';
+  if (!value) return '-';
   const [year, month] = value.split('-').map(Number);
   return new Date(year, month - 1, 1).toLocaleDateString('en-IN', {
     month: 'short',
@@ -101,7 +101,7 @@ export const CATEGORY_LABELS = {
 export const VALUATION_NOTES = {
   MANUAL: null,
   API: null, // shown as a "Live price" badge instead of a warning
-  COST: 'No price recorded yet — showing what you paid.',
+  COST: 'No price recorded yet, showing what you paid.',
   REFERENCE:
     'Indicative Indian rate per gram: international spot landed here through customs duty and GST, scaled to the purity recorded above. It carries no making charge, so a jeweller buying back will pay less.',
   ESTIMATED: 'Estimated from the interest rate, not a market price.',

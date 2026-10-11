@@ -1,6 +1,11 @@
 Django==5.2.6
 djangorestframework==3.16.0
+# API docs generated from the views, so they cannot drift from the code.
+drf-spectacular==0.30.0
 django-cors-headers==4.7.0
 psycopg[binary]==3.2.9
 dj-database-url==2.3.0
 python-dotenv==1.1.1
+# Broker imports: reading .xlsx tradebooks. A hand-rolled reader would be zip +
+# XML + date serials, which is not a few lines.
+openpyxl==3.1.5

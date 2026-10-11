@@ -16,7 +16,7 @@ import { FamilyFilter } from './OwnerFilter';
  * whatever it is handed.
  */
 export function UsersPage() {
-  const { isSuperAdmin, familyName } = useAuth();
+  const { user, isSuperAdmin, familyName } = useAuth();
   // Arriving from the families page as ?family=<id>.
   const [searchParams] = useSearchParams();
   const [family, setFamily] = useState(searchParams.get('family'));
@@ -146,6 +146,12 @@ export function UsersPage() {
                 <Button size="sm" variant="secondary" onClick={() => setDialog({ type: 'password', member })}>
                   Reset password
                 </Button>
+                {/* The server refuses both of these too; hiding them just avoids a dead button. */}
+                {member.id !== user?.id && (isSuperAdmin || !member.is_super_admin) && (
+                  <Button size="sm" variant="danger" onClick={() => setDialog({ type: 'delete', member })}>
+                    Delete
+                  </Button>
+                )}
               </div>
             </Card>
           ))}
@@ -169,18 +175,25 @@ export function UsersPage() {
           onDone={() => done('Password reset. Share it with them securely.')}
         />
       )}
+      {dialog?.type === 'delete' && (
+        <DeleteMember
+          member={dialog.member}
+          onClose={() => setDialog(null)}
+          onDone={() => done('Account deleted.')}
+        />
+      )}
     </div>
   );
 }
 
-const MEMBER_ROLE = { value: 'MEMBER', label: 'Family member — sees only their own investments' };
+const MEMBER_ROLE = { value: 'MEMBER', label: 'Family member: sees only their own investments' };
 const FAMILY_ADMIN_ROLE = {
   value: 'FAMILY_ADMIN',
-  label: 'Family admin — sees and manages their whole family',
+  label: 'Family admin: sees and manages their whole family',
 };
 const SUPER_ADMIN_ROLE = {
   value: 'SUPER_ADMIN',
-  label: 'Super admin — sees and manages every family',
+  label: 'Super admin: sees and manages every family',
 };
 
 function MemberForm({ member, onClose, onDone }) {
@@ -330,8 +343,8 @@ function MemberForm({ member, onClose, onDone }) {
             error={fieldError('is_active')}
             onChange={set('is_active')}
             options={[
-              { value: 'true', label: 'Active — can sign in' },
-              { value: 'false', label: 'Disabled — cannot sign in' },
+              { value: 'true', label: 'Active: can sign in' },
+              { value: 'false', label: 'Disabled: cannot sign in' },
             ]}
           />
         )}
@@ -395,6 +408,40 @@ function PasswordResetForm({ member, onClose, onDone }) {
           {action.pending ? 'Saving…' : 'Reset password'}
         </Button>
       </form>
+    </Modal>
+  );
+}
+
+function DeleteMember({ member, onClose, onDone }) {
+  const action = useSubmit(() => usersApi.remove(member.id));
+  const name = member.display_name || member.username;
+
+  const onConfirm = async () => {
+    try {
+      await action.submit();
+      onDone();
+    } catch {
+      /* surfaced below */
+    }
+  };
+
+  return (
+    <Modal open onClose={onClose} title={`Delete ${name}?`}>
+      <div className="stack">
+        {action.error && <Alert>{action.error}</Alert>}
+        <p className="muted">
+          This removes the account for good. An account that still owns investments is kept: clear
+          its holdings from Delete data first, or disable it instead if you might want it back.
+        </p>
+        <div className="row" style={{ gap: 8 }}>
+          <Button variant="secondary" onClick={onClose} className="btn-block">
+            Keep it
+          </Button>
+          <Button variant="danger" onClick={onConfirm} loading={action.pending} className="btn-block">
+            {action.pending ? 'Deleting…' : 'Delete'}
+          </Button>
+        </div>
+      </div>
     </Modal>
   );
 }

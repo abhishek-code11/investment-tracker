@@ -33,6 +33,30 @@ describe('InvestmentRow', () => {
     expect(screen.getByText(/19\.40%/)).toBeInTheDocument();
   });
 
+  it('after a part-sale, shows the gain on what is held and the booked profit apart', () => {
+    render(
+      <InvestmentRow
+        investment={investment(
+          {},
+          {
+            invested: '23888.50',
+            current_value: '75605.60',
+            unrealized_gain: '51717.10',
+            unrealized_return_pct: '216.49',
+            booked_gain: '218825.40',
+            total_gain: '270542.50',
+            return_pct: '441.03',
+          },
+        )}
+        onOpen={() => {}}
+      />,
+    );
+    expect(screen.getByText(/51,717/)).toBeInTheDocument();
+    expect(screen.getByText(/216\.49%/)).toBeInTheDocument();
+    expect(screen.getByText(/2,18,825.*booked/)).toBeInTheDocument();
+    expect(screen.queryByText(/441\.03%/)).not.toBeInTheDocument();
+  });
+
   it('labels a loss in words as well as colour', () => {
     render(
       <InvestmentRow
@@ -58,6 +82,21 @@ describe('InvestmentRow', () => {
     expect(screen.queryByText(/Alice/)).not.toBeInTheDocument();
     rerender(<InvestmentRow investment={investment()} showOwner onOpen={() => {}} />);
     expect(screen.getByText(/Alice/)).toBeInTheDocument();
+  });
+
+  it('shows what went in and came back for a closed holding, not zeros', () => {
+    render(
+      <InvestmentRow
+        investment={investment(
+          { status: 'SOLD', status_display: 'Sold' },
+          { invested: '0.00', current_value: '0.00', total_invested: '954.00', total_proceeds: '630.00' },
+        )}
+        onOpen={() => {}}
+      />,
+    );
+    expect(screen.getByText(/Invested .*954/)).toBeInTheDocument();
+    expect(screen.getByText(/630/)).toBeInTheDocument();
+    expect(screen.getByText('realised')).toBeInTheDocument();
   });
 
   it('opens the investment when activated', async () => {

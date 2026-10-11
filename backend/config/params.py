@@ -17,8 +17,12 @@ from rest_framework.exceptions import ValidationError
 
 
 def int_param(params, name):
-    """A whole-number query parameter, or None."""
-    raw = (params.get(name) or "").strip()
+    """A whole-number parameter, or None.
+
+    `str()` because these read request *bodies* as well as query strings, and
+    JSON hands back a real int where a query string always hands back text.
+    """
+    raw = str(params.get(name) or "").strip()
     if not raw:
         return None
     try:
@@ -28,8 +32,8 @@ def int_param(params, name):
 
 
 def date_param(params, name):
-    """An ISO `YYYY-MM-DD` query parameter, or None."""
-    raw = (params.get(name) or "").strip()
+    """An ISO `YYYY-MM-DD` parameter, or None."""
+    raw = str(params.get(name) or "").strip()
     if not raw:
         return None
     try:

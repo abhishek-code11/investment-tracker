@@ -157,7 +157,7 @@ export function ChurnReport({ owner, family }) {
           </div>
           <p className="faint" style={{ marginBottom: 10 }}>
             Long-term already, sitting in a holding that has grown past{' '}
-            {assumptions.concentration_limit_pct}% of the portfolio — the gain is taxed at the
+            {assumptions.concentration_limit_pct}% of the portfolio. The gain is taxed at the
             lower rate and the weight needs reducing anyway.
           </p>
           <div className="stack-sm">
@@ -361,7 +361,7 @@ function LotRow({ row, highlight, highlightTone = 'neutral', footer }) {
 
       {!row.priced && (
         <div className="faint" style={{ marginTop: 4 }}>
-          No price recorded — shown at cost.
+          No price recorded, shown at cost.
         </div>
       )}
       {footer && <div className="faint" style={{ marginTop: 6 }}>{footer}</div>}

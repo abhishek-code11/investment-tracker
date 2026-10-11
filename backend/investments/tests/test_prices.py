@@ -5,6 +5,7 @@ slow, rate limiting, or blocked by a corporate proxy.
 """
 
 import json
+import ssl
 import urllib.error
 from datetime import date
 from decimal import Decimal
@@ -116,6 +117,31 @@ class FetchQuoteTests(SimpleTestCase):
                 prices.fetch_quote("INFY.NS")
         self.assertIn("Could not reach", str(caught.exception))
 
+    def test_a_rejected_certificate_is_not_reported_as_a_dead_connection(self):
+        """A proxy inspecting TLS is not a broken network, and saying so costs an hour."""
+        reason = ssl.SSLCertVerificationError(
+            1, "certificate verify failed: Missing Authority Key Identifier"
+        )
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError(reason)):
+            with self.assertRaises(prices.PriceUnavailable) as caught:
+                prices.fetch_quote("INFY.NS")
+        message = str(caught.exception)
+        self.assertIn("certificate", message.lower())
+        self.assertIn("PRICE_TLS_RELAXED", message)
+        self.assertNotIn("Check the connection", message)
+
+    def test_the_relaxed_context_still_verifies_the_certificate(self):
+        """It drops conformance linting, not verification. That distinction is the point."""
+        with self.settings(PRICE_TLS_RELAXED=True):
+            relaxed = prices._tls()
+        with self.settings(PRICE_TLS_RELAXED=False):
+            strict = prices._tls()
+
+        self.assertEqual(relaxed.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(relaxed.check_hostname)
+        self.assertFalse(relaxed.verify_flags & ssl.VERIFY_X509_STRICT)
+        self.assertTrue(strict.verify_flags & ssl.VERIFY_X509_STRICT)
+
     def test_zero_and_missing_prices_are_refused(self):
         for payload in (chart_response(0), chart_response(price=None, previous=None)):
             with patch("urllib.request.urlopen", return_value=payload):
@@ -185,7 +211,7 @@ class RefreshPricesTests(TestCase):
         good = self._stock(name="Infosys", symbol="INFY")
         bad = self._stock(name="Delisted", symbol="NOPE")
 
-        def fake_urlopen(request, timeout=None):
+        def fake_urlopen(request, timeout=None, **kwargs):
             if "NOPE" in request.full_url:
                 raise urllib.error.HTTPError(request.full_url, 404, "NF", {}, BytesIO(b"{}"))
             return chart_response(1500)

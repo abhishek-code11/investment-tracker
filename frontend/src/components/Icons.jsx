@@ -117,6 +117,30 @@ export const MonitorIcon = (props) => (
 );
 
 /** A price tag: the rate you were quoted, rather than the chart of it. */
+export const UploadIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M12 16V4" />
+    <path d="m7.5 8.5 4.5-4.5 4.5 4.5" />
+    <path d="M4 16v3.5h16V16" />
+  </svg>
+);
+
+export const BellIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M6 9a6 6 0 0 1 12 0c0 4 1.5 5.5 2 6.5H4c.5-1 2-2.5 2-6.5Z" />
+    <path d="M10 19a2 2 0 0 0 4 0" />
+  </svg>
+);
+
+export const TrashIcon = (props) => (
+  <svg {...base} {...props}>
+    <path d="M4 7h16" />
+    <path d="M9.5 7V4.5h5V7" />
+    <path d="M6.5 7l1 13h9l1-13" />
+    <path d="M10.5 11v5M13.5 11v5" />
+  </svg>
+);
+
 export const TagIcon = (props) => (
   <svg {...base} {...props}>
     <path d="M12.5 3H20v7.5l-9 9L3 12l9.5-9Z" />

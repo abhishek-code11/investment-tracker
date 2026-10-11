@@ -47,6 +47,22 @@ class Status(models.TextChoices):
 class TransactionKind(models.TextChoices):
     BUY = "BUY", "Buy"
     SELL = "SELL", "Sell"
+    #: A stock split or consolidation. Not a trade: no money moves and nothing
+    #: is disposed of, the units held simply multiply and their cost per unit
+    #: divides. Brokers post it as a sell-and-rebuy of the whole position, which
+    #: would book fictitious disposals and reset the holding period, so the
+    #: importer collapses that pair into one of these.
+    SPLIT = "SPLIT", "Split"
+    #: A demerger. Also not a trade, and the mirror image of a split: the units
+    #: held do not change, but part of what they cost leaves with the company
+    #: being spun off, and turns up as the cost of the shares received in it.
+    DEMERGE = "DEMERGE", "Demerger"
+
+
+#: Ledger events that adjust a position without any money moving and without
+#: anything being disposed of. Everything that branches on BUY-or-SELL has to
+#: let these through instead of guessing which one they resemble.
+ADJUSTMENTS = frozenset({TransactionKind.SPLIT, TransactionKind.DEMERGE})
 
 
 class ValuationSource(models.TextChoices):
@@ -116,7 +132,7 @@ class Transaction(models.Model):
     investment = models.ForeignKey(
         Investment, on_delete=models.CASCADE, related_name="transactions"
     )
-    kind = models.CharField(max_length=4, choices=TransactionKind.choices)
+    kind = models.CharField(max_length=10, choices=TransactionKind.choices)
     txn_date = models.DateField()
     quantity = models.DecimalField(**QUANTITY, validators=[MinValueValidator(Decimal("0.000001"))])
     price_per_unit = models.DecimalField(**PRICE, validators=[MinValueValidator(ZERO)])
@@ -124,6 +140,19 @@ class Transaction(models.Model):
     amount = models.DecimalField(
         **MONEY,
         help_text="BUY: cash out (qty x price + charges). SELL: net proceeds (qty x price - charges).",
+    )
+    #: What an adjustment does, read against its own kind. On a SPLIT: units
+    #: after, per unit before - 10 for a 1:10 split, 0.5 for a 2:1
+    #: consolidation. On a DEMERGE: the fraction of its cost the holding keeps,
+    #: so 0.82 when 18% of it left with the demerged company. Null on a trade,
+    #: where it would mean nothing.
+    ratio = models.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.000001"))],
+        help_text="For a SPLIT: how many units each held unit becomes.",
     )
     cost_basis = models.DecimalField(**MONEY, null=True, blank=True)
     realized_gain = models.DecimalField(**MONEY, null=True, blank=True)
@@ -139,6 +168,14 @@ class Transaction(models.Model):
         ),
     )
     notes = models.CharField(max_length=255, blank=True)
+    external_ref = models.CharField(
+        max_length=64,
+        blank=True,
+        help_text=(
+            "The broker's own id for an imported trade, as 'BROKER:trade id'. What makes "
+            "re-importing the same tradebook a no-op instead of a doubled position."
+        ),
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
     )
@@ -148,14 +185,34 @@ class Transaction(models.Model):
         ordering = ["txn_date", "id"]
         indexes = [models.Index(fields=["investment", "txn_date"])]
         constraints = [
+            # The database, not the importer, is what guarantees a trade lands
+            # once: two people uploading the same file at the same moment still
+            # only get one row.
+            models.UniqueConstraint(
+                fields=["investment", "external_ref"],
+                condition=~models.Q(external_ref=""),
+                name="one_row_per_broker_trade",
+            ),
             models.CheckConstraint(condition=models.Q(quantity__gt=0), name="txn_quantity_positive"),
             models.CheckConstraint(
                 condition=models.Q(price_per_unit__gte=0), name="txn_price_non_negative"
             ),
             models.CheckConstraint(condition=models.Q(charges__gte=0), name="txn_charges_non_negative"),
+            # An adjustment with no ratio would be a row that silently did
+            # nothing to the position it claims to adjust; a ratio on a trade
+            # would be a number nothing reads.
+            models.CheckConstraint(
+                condition=models.Q(kind__in=["SPLIT", "DEMERGE"], ratio__gt=0)
+                | (~models.Q(kind__in=["SPLIT", "DEMERGE"]) & models.Q(ratio__isnull=True)),
+                name="txn_ratio_only_on_adjustments",
+            ),
         ]
 
     def __str__(self):
+        if self.kind == TransactionKind.SPLIT:
+            return f"SPLIT 1:{self.ratio} on {self.txn_date}"
+        if self.kind == TransactionKind.DEMERGE:
+            return f"DEMERGE keeping {self.ratio} of cost on {self.txn_date}"
         return f"{self.kind} {self.quantity} @ {self.price_per_unit} on {self.txn_date}"
 
     @property
@@ -412,6 +469,9 @@ class Security(models.Model):
         max_length=140, blank=True, help_text="Fund house, for a mutual fund scheme."
     )
     isin = models.CharField("ISIN", max_length=12, blank=True)
+    #: BSE scrip code. An Upstox tradebook identifies a share by this number and
+    #: nothing else, so it is the only bridge from that file to a real ticker.
+    bse_code = models.CharField("BSE code", max_length=8, blank=True, db_index=True)
     series = models.CharField(max_length=4, blank=True, help_text="NSE series, e.g. EQ.")
     is_active = models.BooleanField(default=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -444,3 +504,34 @@ class Security(models.Model):
             return ""
         suffix = {StockExchange.NSE: ".NS", StockExchange.BSE: ".BO"}.get(self.exchange, "")
         return f"{self.symbol}{suffix}"
+
+
+class NoticeState(models.Model):
+    """What one person has done with one notice.
+
+    There is no table of notices: they are derived from the ledger whenever
+    they are asked for, so they cannot go stale or disagree with the holding
+    they point at (`investments.notifications`). Only the part belonging to the
+    reader is stored - whether they have seen it, and whether they have put it
+    away - keyed by the stable string each rule invents for itself.
+
+    A key that stops being generated simply stops mattering; the row is small
+    and harmless, and keeping it is what makes a dismissal stick if the same
+    condition comes back.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notice_states"
+    )
+    key = models.CharField(max_length=160)
+    seen_at = models.DateTimeField(null=True, blank=True)
+    dismissed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "key"], name="one_state_per_notice"),
+        ]
+        indexes = [models.Index(fields=["user", "dismissed_at"])]
+
+    def __str__(self):
+        return f"{self.user_id}:{self.key}"

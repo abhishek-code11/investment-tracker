@@ -154,7 +154,7 @@ export function SecurityPicker({
       {searching && <span className="field-hint">Searching…</span>}
       {noMatches && (
         <span className="field-hint">
-          No match found — you can still type it in yourself.
+          No match found. You can still type it in yourself.
         </span>
       )}
       {hint && !searching && !noMatches && <span className="field-hint">{hint}</span>}

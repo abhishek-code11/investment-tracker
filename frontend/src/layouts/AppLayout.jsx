@@ -1,5 +1,6 @@
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../features/auth/AuthContext';
+import { NotificationsBell } from '../features/notifications/NotificationsBell';
 import { ThemeToggle } from '../features/theme/ThemeToggle';
 import {
   ChartIcon,
@@ -7,18 +8,26 @@ import {
   HouseIcon,
   ListIcon,
   TagIcon,
+  TrashIcon,
+  UploadIcon,
   UserIcon,
   UsersIcon,
 } from '../components/Icons';
 
 const NAV = [
+  // Day to day: the overview, the holdings, the analysis of them.
   { to: '/', label: 'Home', Icon: HomeIcon, end: true },
   { to: '/investments', label: 'Investments', Icon: ListIcon },
-  { to: '/market-rates', label: 'Rates', Icon: TagIcon },
   { to: '/reports', label: 'Reports', Icon: ChartIcon },
+  // Keeping the data current.
+  { to: '/market-rates', label: 'Rates', Icon: TagIcon },
+  { to: '/import', label: 'Import', Icon: UploadIcon },
+  // Administration.
   { to: '/users', label: 'Users', Icon: UsersIcon, adminOnly: true },
   { to: '/families', label: 'Families', Icon: HouseIcon, superAdminOnly: true },
+  // Account, with the irreversible action last.
   { to: '/profile', label: 'Profile', Icon: UserIcon },
+  { to: '/delete-data', label: 'Delete', Icon: TrashIcon },
 ];
 
 const TITLES = {
@@ -29,6 +38,7 @@ const TITLES = {
   '/reports': 'Reports',
   '/users': 'Members',
   '/families': 'Families',
+  '/delete-data': 'Delete data',
   '/profile': 'Profile',
 };
 
@@ -78,6 +88,7 @@ export function AppLayout() {
               </div>
             </div>
             <div className="topbar-actions">
+              <NotificationsBell />
               <ThemeToggle />
             </div>
           </div>

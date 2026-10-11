@@ -80,12 +80,13 @@ class UserViewSet(viewsets.ModelViewSet):
     queryset, a family admin reaching for an id outside their family gets a
     404 - the same no-existence-leak rule the investment routes follow.
 
-    Accounts are never deleted - investments hang off them and financial
-    history must survive. Deactivation is the off switch.
+    An account that owns investments is never deleted - financial history must
+    survive, so deactivation is the off switch there. An account with no
+    holdings (a typo, a duplicate, someone who never used it) can be removed.
     """
 
     permission_classes = [IsAdminRole]
-    http_method_names = ["get", "post", "patch", "head", "options"]
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
     throttle_scope = "write"
 
     def get_queryset(self):
@@ -128,6 +129,33 @@ class UserViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         user.set_password(serializer.validated_data["new_password"])
         user.save(update_fields=["password"])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def destroy(self, request, *args, **kwargs):
+        """Only an account with no holdings can be removed.
+
+        Scope is the queryset, so an id in another family is a 404. The other
+        refusals mirror `check_assignment` and `reset_password`.
+        """
+        user = self.get_object()
+        if user.pk == request.user.pk:
+            raise ValidationError({"detail": "You cannot delete your own account."})
+        if user.is_super_admin and not request.user.is_super_admin:
+            raise ValidationError(
+                {"detail": "Only a super admin can delete a super administrator."}
+            )
+        holdings = user.investments.count()
+        if holdings:
+            raise ValidationError(
+                {
+                    "detail": (
+                        "This account still owns %d investment%s. Remove them from Delete "
+                        "data first, or disable the account instead."
+                    )
+                    % (holdings, "" if holdings == 1 else "s")
+                }
+            )
+        user.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

@@ -9,6 +9,7 @@ it came from: `valuation_source` says whether a current value is a real price
 mark, a formula, or just the purchase cost standing in for one.
 """
 
+import math
 from datetime import date
 from decimal import Context, Decimal, ROUND_HALF_UP
 
@@ -22,6 +23,17 @@ from .models import Category, PayoutFrequency, Status
 MONEY_CONTEXT = Context(prec=60, rounding=ROUND_HALF_UP)
 
 ZERO = Decimal("0")
+ONE = Decimal("1")
+
+#: Within one day: buy, then the adjustments, then sell. A same-day purchase
+#: stays available to a same-day sale however the broker ordered the rows, and
+#: an adjustment lands after the day's purchases and before the day's sales.
+_REPLAY_ORDER = {"BUY": 0, "SPLIT": 1, "DEMERGE": 2, "SELL": 3}
+
+#: Kinds that adjust a position without money moving. Kept as strings so this
+#: module stays free of model imports, which is what lets it be unit-tested on
+#: plain objects.
+_ADJUSTMENTS = frozenset({"SPLIT", "DEMERGE"})
 CENT = Decimal("0.01")
 MICRO = Decimal("0.000001")
 HUNDRED = Decimal("100")
@@ -94,9 +106,10 @@ MIN_ANNUALISE_DAYS = 90
 #: Bisection bounds for the internal rate of return. -99.9999% is "essentially
 #: everything went"; 100000% is past any real return. Both ends exist so that a
 #: bracket is found whenever one exists at all.
-IRR_LOW = Decimal("-0.999999")
-IRR_HIGH = Decimal("1000")
-IRR_TOLERANCE = Decimal("0.00000001")
+#: The solve itself runs in floats - see xirr() - so these are floats.
+IRR_LOW = -0.999999
+IRR_HIGH = 1000.0
+IRR_TOLERANCE = 1e-8
 IRR_ITERATIONS = 200
 
 
@@ -109,20 +122,28 @@ def annualised_pct(cost, value, days):
     """
     if days < MIN_ANNUALISE_DAYS or Decimal(cost) <= 0 or Decimal(value) <= 0:
         return None
-    growth = Decimal(value) / Decimal(cost)
-    years = Decimal(days) / DAYS_PER_YEAR
     try:
-        return _rate((growth ** (1 / years) - 1) * HUNDRED)
+        # In floats, like xirr: the answer is reported to two decimal places and
+        # Decimal's fractional power is the most expensive call in the module.
+        growth = float(value) / float(cost)
+        return _rate((growth ** (365.0 / days) - 1.0) * 100.0)
     except (ArithmeticError, ValueError):
         return None
 
 
-def _npv(rate, flows, start):
-    """What the dated flows are worth today, discounted at an annual rate."""
-    total = ZERO
-    for when, amount in flows:
-        years = Decimal((when - start).days) / DAYS_PER_YEAR
-        total += amount / (1 + rate) ** years
+def _npv(rate, series):
+    """What the flows are worth today, discounted at an annual rate.
+
+    `series` is (years_from_start, amount) in floats, prepared once by `xirr`.
+    """
+    total = 0.0
+    base = 1.0 + rate
+    for years, amount in series:
+        discount = base ** years
+        # A long series at the bottom of the bracket underflows the discount to
+        # zero; the present value there is unbounded, and inf keeps the sign
+        # test meaningful instead of raising.
+        total += amount / discount if discount else math.copysign(math.inf, amount)
     return total
 
 
@@ -136,7 +157,9 @@ def xirr(flows):
 
     Solved by bisection rather than Newton-Raphson: a few dozen more iterations
     for a method that cannot diverge or land on the wrong root of a series that
-    changes sign more than once.
+    changes sign more than once. The bisection runs in floats - the answer is
+    reported to two decimal places, and Decimal's fractional powers cost about
+    fifty times as much per iteration for precision nothing reads.
 
     None when there is no rate to find - fewer than two flows, all the money
     going the same way, or too short a period to annualise honestly.
@@ -151,29 +174,30 @@ def xirr(flows):
     if not (any(a < 0 for _, a in dated) and any(a > 0 for _, a in dated)):
         return None
 
+    series = [(float((when - start).days) / 365.0, float(amount)) for when, amount in dated]
     low, high = IRR_LOW, IRR_HIGH
-    at_low = _npv(low, dated, start)
-    if at_low * _npv(high, dated, start) > 0:
+    at_low = _npv(low, series)
+    if at_low * _npv(high, series) > 0:
         return None  # not bracketed: no sign change between the bounds
 
     middle = (low + high) / 2
     for _ in range(IRR_ITERATIONS):
         middle = (low + high) / 2
-        value = _npv(middle, dated, start)
+        value = _npv(middle, series)
         if abs(value) < IRR_TOLERANCE or (high - low) < IRR_TOLERANCE:
             break
         if value * at_low < 0:
             high = middle
         else:
             low, at_low = middle, value
-    return _rate(middle * HUNDRED)
+    return _rate(middle * 100.0)
 
 
 def transaction_flows(transactions, as_of):
     """Purchases as money out, sales as money in, dated."""
     flows = []
     for txn in transactions:
-        if txn.txn_date > as_of:
+        if txn.txn_date > as_of or txn.kind in _ADJUSTMENTS:
             continue
         flows.append((txn.txn_date, -txn.amount if txn.kind == "BUY" else txn.amount))
     return flows
@@ -238,37 +262,70 @@ def build_lots(transactions):
     an earlier sale may already have eaten it, and the holding period of a gain
     follows the units that left rather than the position's opening date.
     """
-    ordered = sorted(transactions, key=lambda t: (t.txn_date, t.id or 0))
+    # One chronological pass, because a split has to land *between* the sales
+    # before it and the sales after it - the lots it multiplies are whichever
+    # ones are open at that moment, and nothing else.
+    #
+    # Within a day the order is buy, then split, then sell. That keeps a
+    # same-day purchase available to a same-day sale however the broker happened
+    # to list the rows, and it is what makes a purchase unreachable from a sale
+    # that predates it: the lot simply does not exist yet when the sale is
+    # reached. (That used to need an explicit date guard, after a correction
+    # which moved a purchase past the sale depending on it passed validation and
+    # then broke the position it had just orphaned.)
+    ordered = sorted(
+        transactions, key=lambda t: (t.txn_date, _REPLAY_ORDER.get(t.kind, 3), t.id or 0)
+    )
 
     lots = []
     by_id = {}
-    for txn in ordered:
-        if txn.kind != "BUY":
-            continue
-        lot = {
-            "txn": txn,
-            "quantity": txn.quantity,
-            "remaining": txn.quantity,
-            "cost_per_unit": (txn.amount / txn.quantity) if txn.quantity else ZERO,
-        }
-        lots.append(lot)
-        if txn.id is not None:
-            by_id[txn.id] = lot
-
     oversold = ZERO
     sales = []
+
     for txn in ordered:
+        if txn.kind == "BUY":
+            lot = {
+                "txn": txn,
+                "quantity": txn.quantity,
+                "remaining": txn.quantity,
+                "cost_per_unit": (txn.amount / txn.quantity) if txn.quantity else ZERO,
+            }
+            lots.append(lot)
+            if txn.id is not None:
+                by_id[txn.id] = lot
+            continue
+
+        if txn.kind == "SPLIT":
+            # No money moves and nothing is disposed of. Each open lot keeps its
+            # own cost and its own acquisition date - which is the point, since
+            # both the holding period and the cost basis follow the original
+            # purchase, not the split.
+            ratio = txn.ratio or ONE
+            if ratio <= 0:
+                continue
+            for lot in lots:
+                lot["quantity"] *= ratio
+                lot["remaining"] *= ratio
+                lot["cost_per_unit"] /= ratio
+            continue
+
+        if txn.kind == "DEMERGE":
+            # The mirror of a split: the units are untouched, part of what they
+            # cost left with the company spun off. Dating it on its own day is
+            # what keeps an earlier sale's booked gain where it was - the cost
+            # only drops for the sales that come after.
+            kept = txn.ratio or ONE
+            if kept <= 0:
+                continue
+            for lot in lots:
+                lot["cost_per_unit"] *= kept
+            continue
+
         if txn.kind != "SELL":
             continue
+
         outstanding = txn.quantity
         consumed = []
-
-        # Units cannot come out of a purchase that had not happened yet. Without
-        # this a sale would quietly draw on a *later* buy, which is how a
-        # correction that moved a purchase past the sale depending on it passed
-        # `ledger_problem` and then broke the position it had just orphaned.
-        def in_time(lot):
-            return lot["txn"].txn_date <= txn.txn_date
 
         def take(lot):
             nonlocal outstanding
@@ -280,14 +337,13 @@ def build_lots(transactions):
             consumed.append((lot, taken))
 
         named = by_id.get(getattr(txn, "source_lot_id", None))
-        if named is not None and in_time(named):
+        if named is not None:
             take(named)
 
         for lot in lots:  # oldest first
             if outstanding <= 0:
                 break
-            if in_time(lot):
-                take(lot)
+            take(lot)
 
         oversold += outstanding
         sales.append({"sale": txn, "consumed": consumed, "unmatched": outstanding})
@@ -343,6 +399,8 @@ def walk_ledger(transactions):
     total_charges = ZERO
 
     for txn in transactions:
+        if txn.kind in _ADJUSTMENTS:
+            continue  # no money moved, so it belongs in no total here
         total_charges += txn.charges
         if txn.kind == "BUY":
             total_bought += txn.amount
@@ -446,12 +504,12 @@ def rebook_sales(transactions):
     from numbers that have since changed, so leaving them would report a gain
     the ledger no longer supports. Returns the sales whose figures moved.
     """
-    ordered = sorted(transactions, key=lambda t: (t.txn_date, t.id or 0))
+    ordered = sorted(transactions, key=lambda t: (t.txn_date, _REPLAY_ORDER.get(t.kind, 3), t.id or 0))
     history = []
     changed = []
 
     for txn in ordered:
-        if txn.kind == "BUY":
+        if txn.kind in ("BUY",) or txn.kind in _ADJUSTMENTS:
             history.append(txn)
             continue
 
@@ -532,10 +590,15 @@ def fixed_deposit_projection(detail, principal, on_date=None):
 # --- Position summary -----------------------------------------------------
 
 
-def summarise(investment, as_of=None):
+def summarise(investment, as_of=None, with_returns=True):
     """Every number the API reports for one investment.
 
     Expects `transactions` and `valuations` to be prefetched; it never queries.
+
+    `with_returns=False` leaves the three rates of return unsolved. Only for
+    callers that want the amounts alone - the value-over-time chart re-derives
+    every holding at twelve month ends and reads none of the rates, and solving
+    an XIRR it will throw away is the most expensive thing on that page.
     """
     as_of = as_of or date.today()
     # Filtering by date is what makes an as-of-then snapshot (the value-over-time
@@ -602,10 +665,11 @@ def summarise(investment, as_of=None):
 
     # What closing the position today would put in your pocket, which is the
     # flow that makes the series solvable for a rate.
-    flows = transaction_flows(transactions, as_of)
-    terminal = money(current_value + income_received)
-    if terminal > 0:
-        flows.append((as_of, terminal))
+    if with_returns:
+        flows = transaction_flows(transactions, as_of)
+        terminal = money(current_value + income_received)
+        if terminal > 0:
+            flows.append((as_of, terminal))
 
     return {
         "units_held": qty(units),
@@ -617,18 +681,25 @@ def summarise(investment, as_of=None):
         "unrealized_gain": unrealized_gain,
         "realized_gain": realized_gain,
         "income_received": money(income_received),
+        # Profit already in hand - sales plus income. What the list shows as
+        # "booked" beside the gain on what is still held.
+        "booked_gain": money(realized_gain + income_received),
         "total_gain": total_gain,
         "total_proceeds": money(ledger["total_proceeds"]),
         "total_charges": money(ledger["total_charges"]),
         # The headline figure stays the simple one, so every existing caller
         # keeps its meaning; `returns` carries all three.
         "return_pct": _pct(total_gain, total_invested),
-        "returns": returns(
-            total_invested,
-            total_gain,
-            money(current_value + realized_gain + income_received),
-            held["days"],
-            flows,
+        "returns": (
+            returns(
+                total_invested,
+                total_gain,
+                money(current_value + realized_gain + income_received),
+                held["days"],
+                flows,
+            )
+            if with_returns
+            else None
         ),
         "unrealized_return_pct": _pct(unrealized_gain, invested_held),
         "valuation_source": source,

@@ -19,7 +19,7 @@ export const CATEGORY_SCHEMA = {
     namePlaceholder: 'e.g. Infosys',
     quantity: { label: 'Number of shares', decimals: 4, placeholder: '10' },
     price: { label: 'Buy price per share', decimals: 2 },
-    currentPrice: { label: 'Current price per share', hint: 'Optional — you can add this later.' },
+    currentPrice: { label: 'Current price per share', hint: 'Optional. You can add this later.' },
     charges: { label: 'Brokerage and charges', hint: 'Included in your cost.' },
     detail: [
       // Rendered as a searchable picker over the mirrored NSE listing, so the
@@ -30,7 +30,7 @@ export const CATEGORY_SCHEMA = {
         type: 'security',
         required: true,
         uppercase: true,
-        hint: 'Search by company name — the symbol and ISIN are filled in for you.',
+        hint: 'Search by company name; the symbol and ISIN are filled in for you.',
       },
       { name: 'exchange', label: 'Exchange', type: 'select', options: EXCHANGES, default: 'NSE' },
       { name: 'isin', label: 'ISIN', readOnly: true, placeholder: 'From the listing' },
@@ -42,10 +42,10 @@ export const CATEGORY_SCHEMA = {
     label: 'Mutual funds',
     blurb: 'Lump sum or SIP',
     nameLabel: 'Scheme name',
-    namePlaceholder: 'e.g. Parag Parikh Flexi Cap — Direct Growth',
+    namePlaceholder: 'e.g. Parag Parikh Flexi Cap - Direct Growth',
     quantity: { label: 'Units', decimals: 4, placeholder: '412.55' },
     price: { label: 'NAV at purchase', decimals: 4 },
-    currentPrice: { label: 'Current NAV', hint: 'Optional — you can add this later.', decimals: 4 },
+    currentPrice: { label: 'Current NAV', hint: 'Optional. You can add this later.', decimals: 4 },
     charges: { label: 'Charges', hint: 'Stamp duty and other costs, if any.' },
     detail: [
       // Searchable over the mirrored AMFI scheme list, so the scheme code that
@@ -57,7 +57,7 @@ export const CATEGORY_SCHEMA = {
         securityKind: 'MF_SCHEME',
         placeholder: 'Search by scheme name, e.g. Parag Parikh Flexi Cap',
         required: true,
-        hint: 'Pick the exact plan — Direct and Regular have different NAVs.',
+        hint: 'Pick the exact plan. Direct and Regular have different NAVs.',
       },
       { name: 'isin', label: 'ISIN', readOnly: true, placeholder: 'From the scheme list' },
       { name: 'amc', label: 'AMC / fund house', placeholder: 'e.g. PPFAS' },
@@ -168,14 +168,14 @@ export const CATEGORY_SCHEMA = {
   // note on `Category.GOLD` in the backend model.
   GOLD: {
     label: 'Commodities',
-    blurb: 'Gold or silver — physical, digital, ETF or bond',
+    blurb: 'Gold or silver: physical, digital, ETF or bond',
     nameLabel: 'Description',
-    namePlaceholder: 'e.g. 22K chain — Ahmedabad',
+    namePlaceholder: 'e.g. 22K chain, Ahmedabad',
     // Weight in grams, at a rate quoted per 10 grams: see goldRate.js. The
     // labels here are the fallback for a holding measured in units.
     quantity: { label: 'Quantity', decimals: 4, placeholder: '10' },
     price: { label: 'Purchase rate', decimals: 2 },
-    currentPrice: { label: 'Current rate', hint: 'Optional — you can add this later.' },
+    currentPrice: { label: 'Current rate', hint: 'Optional. You can add this later.' },
     charges: { label: 'Making charges / GST', hint: 'Included in your cost.' },
     detail: [
       {
@@ -249,15 +249,15 @@ export const CATEGORY_SCHEMA = {
         optionsFor: (detail) =>
           detail?.metal === 'SILVER'
             ? [
-                { value: '', label: 'Not sure — assume pure' },
-                { value: '999', label: '999 — fine silver' },
-                { value: '925', label: '925 — sterling' },
-                { value: '900', label: '900 — coin silver' },
+                { value: '', label: 'Not sure, assume pure' },
+                { value: '999', label: '999, fine silver' },
+                { value: '925', label: '925, sterling' },
+                { value: '900', label: '900, coin silver' },
               ]
             : [
-                { value: '', label: 'Not sure — assume pure' },
-                { value: '24K', label: '24K / 999 — pure' },
-                { value: '22K', label: '22K / 916 — most jewellery' },
+                { value: '', label: 'Not sure, assume pure' },
+                { value: '24K', label: '24K / 999, pure' },
+                { value: '22K', label: '22K / 916, most jewellery' },
                 { value: '18K', label: '18K / 750' },
               ],
         // The rate is for the pure metal, so this is what stops 22K jewellery

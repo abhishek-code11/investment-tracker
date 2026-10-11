@@ -20,3 +20,12 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Broker exports. These are real trade histories - they are for feeding the
+# importer, never for committing.
+*.xlsx
+*.csv
+!backend/**/fixtures/*.csv
+
+# Runtime state (the security master refresh stamp)
+backend/var/
